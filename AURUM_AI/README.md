@@ -43,11 +43,13 @@ Nothing is deleted silently. Exports and the `validated_candles` view exclude `i
 
 ### Traceability
 Every candle row keeps `broker_symbol`, the original `mt5_time` (server epoch seconds), `collection_run_id`,
-`source` (`mt5`, or `twelvedata` for the backup feed), `ingested_at` and `updated_at`. Ticks keep `source` too. Each run's raw MT5 response is kept in
+`source` (`mt5`, also for the MetaApi backend, which reads the same broker server; or `twelvedata` for the backup feed), `ingested_at` and `updated_at`. Ticks keep `source` too. Each run's raw MT5 response is kept in
 `data/raw/<YYYYMMDD>/<run_id>/<SYMBOL>_<TF>.parquet`.
 
 ## 2. Required software
-* Windows 10/11 (the `MetaTrader5` Python package is Windows-only)
+* Windows 10/11 (the `MetaTrader5` Python package is Windows-only). **On a Mac or Linux, or with no PC at all:** set
+  `MARKET_DATA_BACKEND=metaapi` and read the same MT5 demo account through MetaApi's cloud API. Every command below
+  then works the same way, and the hosted API can collect by itself. See [docs/BROKER_METAAPI.md](docs/BROKER_METAAPI.md)
 * MetaTrader 5 terminal from your broker, logged in to a **demo** account
 * Python 3.11 or 3.12, 64-bit (must match the 64-bit terminal)
 * PostgreSQL 14+ with TimescaleDB 2.x — easiest via Docker Desktop (`docker-compose.yml` included);

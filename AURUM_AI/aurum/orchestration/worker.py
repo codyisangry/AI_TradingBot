@@ -19,6 +19,10 @@ finished days so trades synced late are included. Reads stored rows only; MT5 is
 Optional step ``backup_prices``: the cloud backup price feed (aurum/collectors/backup_prices.py), only when
 TWELVE_DATA_API_KEY is set. It fetches nothing while the MT5 PC is sending prices.
 
+Optional step ``broker_feed``: the cloud broker feed (aurum/collectors/broker_feed.py), only when
+MARKET_DATA_BACKEND=metaapi with METAAPI_TOKEN and METAAPI_ACCOUNT_ID set. It reads the MT5 DEMO account through MetaApi
+(prices, account mirror, candles every COLLECTION_INTERVAL_SECONDS), so no Windows PC is needed. Read-only.
+
 Optional step 0, ``approval_expiry``: Module 07's own expiry pass, only when ``approval_responses.expire_overdue_requests``
 is on (hosts that run no Module 07 worker).
 
@@ -57,6 +61,9 @@ class Worker:
         st = self.svc.settings
         if getattr(st, "backup_prices_enabled", False) and getattr(st, "twelve_data_api_key", None) is not None:
             steps.insert(0, ("backup_prices", self._backup_prices))         # before schedules, so WF08-01 sees the candles
+        from aurum.collectors.broker_feed import enabled as broker_feed_enabled
+        if broker_feed_enabled(st):
+            steps.insert(0, ("broker_feed", self._broker_feed))             # first: fresh broker prices idle the backup feed
         if force_health or self._health_due(self.svc.config().health.interval_seconds):
             steps += [("health", self.svc.check_all), ("workflow_health", self.svc.evaluate_workflow_health)]
             self._last_health = time.monotonic()
@@ -105,6 +112,10 @@ class Worker:
 
     def _backup_prices(self) -> dict[str, Any]:
         from aurum.collectors.backup_prices import feed_from_settings
+        return feed_from_settings(self.svc.repo.engine, self.svc.settings).run()
+
+    def _broker_feed(self) -> dict[str, Any]:
+        from aurum.collectors.broker_feed import feed_from_settings
         return feed_from_settings(self.svc.repo.engine, self.svc.settings).run()
 
     def _approval_expiry(self) -> dict[str, Any]:

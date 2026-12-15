@@ -54,8 +54,8 @@ class _Report:
 
 
 def _secrets(s: Settings) -> list[str]:
-    vals = [x.get_secret_value() for x in (s.mt5_password, s.db_password, s.database_url, s.aurum_admin_api_key)
-            if x is not None]
+    vals = [x.get_secret_value() for x in (s.mt5_password, s.db_password, s.database_url, s.aurum_admin_api_key,
+                                           getattr(s, "metaapi_token", None)) if x is not None]
     from urllib.parse import quote_plus
     return vals + [quote_plus(v) for v in vals]
 
@@ -196,6 +196,47 @@ def diagnose_mt5(settings: Settings, instruments: list[InstrumentConfig], mt5_mo
         _symbols_and_history(r, mt5, settings, instruments)
     finally:
         _shutdown(mt5)
+    return r.steps
+
+
+def diagnose_metaapi(settings: Settings, instruments: list[InstrumentConfig], transport: Any | None = None) -> list[Step]:
+    """MARKET_DATA_BACKEND=metaapi: settings, account lookup + DEMO check, server time, then each broker symbol."""
+    from aurum.gateways.metaapi_gateway import MetaApiGateway
+    from aurum.gateways.mt5_gateway import MT5Error
+    r = _Report("metaapi", _secrets(settings))
+    if settings.metaapi_token is None or not settings.metaapi_account_id:
+        r.add("settings", FAIL, "METAAPI_TOKEN or METAAPI_ACCOUNT_ID is missing",
+              "Copy both from app.metaapi.cloud (API access / Accounts) into .env.")
+        return r.steps
+    r.add("settings", OK, f"account {settings.metaapi_account_id}, token set")
+    try:
+        gw = MetaApiGateway(settings, transport=transport)
+        rep = gw.connect()
+    except MT5Error as exc:
+        r.add("connect", FAIL, exc, "The account must be DEPLOYED and CONNECTED at app.metaapi.cloud, and a DEMO "
+                                    "account. Connect it with the investor (read-only) password.")
+        return r.steps
+    try:
+        r.add("connect", OK, f"{rep.login} on {rep.server} ({rep.trade_mode}) via {rep.terminal_name}")
+        inv = gw.investor_mode
+        r.add("read-only password", OK if inv else WARN,
+              "investor password in use" if inv else "MetaApi did not confirm an investor password",
+              "" if inv else "Reconnect the account in MetaApi with the investor password so the broker refuses trades.")
+        cc = gw.verify_clock(instruments)
+        r.add("server time", OK if cc.ok and cc.status == "ok" else (FAIL if cc.status == "mismatch" else WARN), cc.message)
+        for inst in instruments:
+            try:
+                spec = gw.symbol_spec(inst.broker_symbol)
+            except MT5Error as exc:
+                r.add(f"symbol {inst.broker_symbol}", FAIL, exc)
+                continue
+            if spec is None:
+                r.add(f"symbol {inst.broker_symbol}", FAIL, "not offered by this account",
+                      "Fix broker_symbol in config/instruments.yaml (Exness demo symbols end in m, e.g. XAUUSDm).")
+            else:
+                r.add(f"symbol {inst.broker_symbol}", OK, f"bid {spec['bid']} ask {spec['ask']}")
+    finally:
+        gw.shutdown()
     return r.steps
 
 

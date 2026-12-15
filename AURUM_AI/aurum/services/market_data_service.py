@@ -53,8 +53,9 @@ class RunSummary:
 
 class MarketDataService:
     def __init__(self, settings: Settings, gateway: MT5Gateway, repo: Repository,
-                 validator: ValidationService | None = None):
+                 validator: ValidationService | None = None, snapshots: bool = True):
         self.settings = settings
+        self.snapshots = snapshots          # False on hosts with a read-only disk (the hosted API's cloud feed)
         self.gateway = gateway
         self.repo = repo
         self.validator = validator or ValidationService(settings.gap_range_multiple)
@@ -139,7 +140,7 @@ class MarketDataService:
 
     def _snapshot(self, df: pd.DataFrame, kind: str, run_id: str, symbol: str, tf: str) -> Path | None:
         """Immutable per-run parquet snapshot: data/raw|processed/<YYYYMMDD>/<run_id>/<SYMBOL>_<TF>.parquet."""
-        if df is None or df.empty:
+        if df is None or df.empty or not self.snapshots:
             return None
         path = self.data_dir / kind / datetime.now(timezone.utc).strftime("%Y%m%d") / run_id / f"{symbol}_{tf}.parquet"
         path.parent.mkdir(parents=True, exist_ok=True)

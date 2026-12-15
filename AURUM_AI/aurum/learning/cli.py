@@ -87,11 +87,12 @@ def run(csv: Optional[Path] = typer.Option(None, "--csv", help="Read closed trad
                 _fail(str(exc))
         else:
             from aurum.config import get_settings
-            from aurum.gateways.mt5_gateway import MT5Error, MT5Gateway
+            from aurum.gateways import open_gateway
+            from aurum.gateways.mt5_gateway import MT5Error
             now = datetime.now(timezone.utc)
             since = agent.lineage.last_close_time - timedelta(days=1) if agent.lineage.last_close_time else now - timedelta(days=days)
             try:
-                with MT5Gateway(get_settings()) as gw:
+                with open_gateway(get_settings()) as gw:
                     trades = gw.closed_trades(since, now)
             except MT5Error as exc:
                 _fail(str(exc))

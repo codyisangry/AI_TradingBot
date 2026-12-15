@@ -62,8 +62,8 @@ def _fail(msg: str, code: int = 1) -> None:
 
 
 def _gateway(s: Settings):
-    from aurum.gateways.mt5_gateway import MT5Gateway
-    return MT5Gateway(s)
+    from aurum.gateways import open_gateway
+    return open_gateway(s)  # MARKET_DATA_BACKEND: mt5 (local terminal) or metaapi (cloud, any OS)
 
 
 def _repo(s: Settings):
@@ -130,7 +130,7 @@ def check() -> None:
 def diagnose(mt5: bool = typer.Option(True, "--mt5/--no-mt5", help="Diagnose the MetaTrader 5 connection"),
              db: bool = typer.Option(True, "--db/--no-db", help="Diagnose the database connection")) -> None:
     """Step-by-step, read-only diagnosis of the MT5 and database connections (explains errors such as -6)."""
-    from aurum.diagnostics import FAIL, OK, WARN, diagnose_database, diagnose_mt5
+    from aurum.diagnostics import FAIL, OK, WARN, diagnose_database, diagnose_metaapi, diagnose_mt5
     s = _settings()
     steps = []
     if mt5:
@@ -138,7 +138,7 @@ def diagnose(mt5: bool = typer.Option(True, "--mt5/--no-mt5", help="Diagnose the
             instruments = _instruments(s, None)
         except (SymbolMappingError, FileNotFoundError) as exc:
             _fail(str(exc))
-        steps += diagnose_mt5(s, instruments)
+        steps += diagnose_metaapi(s, instruments) if s.market_data_backend == "metaapi" else diagnose_mt5(s, instruments)
     if db:
         steps += diagnose_database(s)
     t = Table(title="AURUM AI - connection diagnosis (read-only)")
