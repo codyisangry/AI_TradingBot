@@ -1,0 +1,358 @@
+"""MetaApi backend: the MT5 DEMO account read through MetaApi's cloud REST API (macOS / Linux / hosted API).
+
+MetaApi is replaced by an httpx MockTransport that answers like its REST API; the database is a temporary SQLite file.
+Nothing here reaches the network."""
+from __future__ import annotations
+
+import re
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from urllib.parse import unquote
+
+import httpx
+import pytest
+from sqlalchemy import select
+
+from aurum.account.db_models import AccountDeal, AccountOrder, AccountSnapshot, TradeRecord
+from aurum.collectors.broker_feed import BrokerFeed, enabled
+from aurum.collectors.candle_collector import collect_candles
+from aurum.config import InstrumentConfig, Settings
+from aurum.database.connection import engine_from_settings, init_database, session_scope
+from aurum.database.models import MarketCandle, MarketTick
+from aurum.gateways import open_gateway
+from aurum.gateways.metaapi_gateway import MetaApiGateway, MetaApiHttp
+from aurum.gateways.mt5_gateway import MT5ConnectionError, MT5Gateway, NonDemoAccountError, ReadOnlyViolation
+
+TOKEN = "metaapi-secret-token-123"
+ACCOUNT = "acc-1234567890"
+NOW = datetime(2026, 12, 15, 14, 2, 30, tzinfo=timezone.utc)      # a Tuesday: every market open
+TF_SECONDS = {"5m": 300, "15m": 900, "1h": 3600, "4h": 14400, "1d": 86400}
+PKG = Path(__file__).resolve().parent.parent / "aurum"
+
+
+def iso(t: datetime) -> str:
+    return t.isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+class FakeMetaApi:
+    """Answers the MetaApi provisioning, client and market-data REST paths the gateway reads."""
+
+    def __init__(self, account_type="ACCOUNT_TRADE_MODE_DEMO", state="DEPLOYED", status="CONNECTED",
+                 investor=True, history=1500, symbols=("EURUSDm", "XAUUSDm", "GBPUSDm", "US30m")):
+        self.requests: list[httpx.Request] = []
+        self.account_type, self.state, self.status, self.investor = account_type, state, status, investor
+        self.history, self.symbols = history, set(symbols)
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        self.requests.append(request)
+        if request.headers.get("auth-token") != TOKEN:
+            return httpx.Response(401, json={"message": "bad token"})
+        host, path = request.url.host, unquote(request.url.path)
+        if host == "mt-provisioning-api-v1.agiliumtrade.agiliumtrade.ai":
+            if path == "/users/current/servers/mt-client-api":
+                return httpx.Response(200, json={"domain": "agiliumtrade.ai", "hostname": "mt-client-api-v1"})
+            if path == f"/users/current/accounts/{ACCOUNT}":
+                return httpx.Response(200, json={"_id": ACCOUNT, "state": self.state, "connectionStatus": self.status,
+                                                 "region": "london", "type": "cloud-g2", "login": "12345678",
+                                                 "server": "Exness-MT5Trial"})
+            return httpx.Response(404, json={"message": "nope"})
+        base = f"/users/current/accounts/{ACCOUNT}"
+        assert path.startswith(base), path
+        rest = path[len(base):]
+        if host == "mt-client-api-v1.london.agiliumtrade.ai":
+            return self._client(rest, request)
+        if host == "mt-market-data-client-api-v1.london.agiliumtrade.ai":
+            return self._candles(rest, request)
+        return httpx.Response(404)
+
+    def _client(self, rest: str, request: httpx.Request) -> httpx.Response:
+        if rest == "/account-information":
+            return httpx.Response(200, json={
+                "platform": "mt5", "broker": "Exness Technologies Ltd", "currency": "USD", "server": "Exness-MT5Trial",
+                "balance": 10000.0, "equity": 10025.5, "margin": 100.0, "freeMargin": 9925.5, "leverage": 200,
+                "marginLevel": 10025.5, "tradeAllowed": False, "investorMode": self.investor, "login": 12345678,
+                "credit": 0, "name": "Demo", "type": self.account_type})
+        if rest == "/server-time":
+            return httpx.Response(200, json={"time": iso(NOW), "brokerTime": "2026-12-15 16:02:30.000"})
+        m = re.fullmatch(r"/symbols/([^/]+)/(specification|current-price)", rest)
+        if m:
+            sym, what = m.groups()
+            if sym not in self.symbols:
+                return httpx.Response(404, json={"message": "Symbol not found"})
+            gold = sym.startswith("XAU")
+            if what == "specification":
+                return httpx.Response(200, json={"symbol": sym, "digits": 3 if gold else 5, "point": 0.001 if gold else 0.00001,
+                                                 "tickSize": 0.001 if gold else 0.00001, "contractSize": 100 if gold else 100000,
+                                                 "minVolume": 0.01, "maxVolume": 200, "volumeStep": 0.01,
+                                                 "tradeMode": "SYMBOL_TRADE_MODE_FULL", "baseCurrency": sym[:3],
+                                                 "profitCurrency": "USD", "description": sym})
+            bid = 2650.123 if gold else 1.10012
+            return httpx.Response(200, json={"symbol": sym, "bid": bid, "ask": bid + (0.12 if gold else 0.00008),
+                                             "profitTickValue": 1.0, "lossTickValue": 1.0, "time": iso(NOW - timedelta(seconds=2)),
+                                             "brokerTime": "2026-12-15 16:02:28.000"})
+        m = re.fullmatch(r"/history-deals/time/([^/]+)/([^/]+)", rest)
+        if m:
+            t0 = NOW - timedelta(days=2)
+            return httpx.Response(200, json=[
+                {"id": "1001", "type": "DEAL_TYPE_BALANCE", "time": iso(t0), "profit": 10000, "platform": "mt5"},
+                {"id": "1002", "type": "DEAL_TYPE_BUY", "entryType": "DEAL_ENTRY_IN", "symbol": "XAUUSDm", "time": iso(t0 + timedelta(hours=1)),
+                 "volume": 0.1, "price": 2600.0, "profit": 0, "commission": -0.5, "swap": 0, "positionId": "555", "orderId": "77",
+                 "stopLoss": 2590.0, "takeProfit": 2630.0, "magic": 0, "platform": "mt5"},
+                {"id": "1003", "type": "DEAL_TYPE_SELL", "entryType": "DEAL_ENTRY_OUT", "symbol": "XAUUSDm", "time": iso(t0 + timedelta(hours=3)),
+                 "volume": 0.1, "price": 2625.0, "profit": 250.0, "commission": -0.5, "swap": -1.0, "positionId": "555",
+                 "orderId": "78", "platform": "mt5"}])
+        if rest == "/orders":
+            return httpx.Response(200, json=[{"id": "9001", "type": "ORDER_TYPE_SELL_LIMIT", "state": "ORDER_STATE_PLACED",
+                                              "symbol": "XAUUSDm", "openPrice": 2700.0, "volume": 0.2, "currentVolume": 0.2,
+                                              "stopLoss": 2720.0, "takeProfit": 2650.0, "time": iso(NOW - timedelta(hours=1)),
+                                              "expirationType": "ORDER_TIME_GTC", "platform": "mt5"}])
+        return httpx.Response(404, json={"message": "unknown"})
+
+    def _candles(self, rest: str, request: httpx.Request) -> httpx.Response:
+        m = re.fullmatch(r"/historical-market-data/symbols/([^/]+)/timeframes/([^/]+)/candles", rest)
+        if not m or m.group(1) not in self.symbols:
+            return httpx.Response(404, json={"message": "no data"})
+        step = TF_SECONDS[m.group(2)]
+        limit = int(request.url.params.get("limit", 1000))
+        assert limit <= 1000
+        start = request.url.params.get("startTime")
+        newest_open = int(NOW.timestamp()) // step * step          # the forming candle
+        top = newest_open if start is None else int(datetime.fromisoformat(start.replace("Z", "+00:00")).timestamp()) // step * step
+        oldest_allowed = newest_open - (self.history - 1) * step
+        out = []
+        t = top
+        while len(out) < limit and t >= oldest_allowed:
+            px = 1.1 + (t % 7200) / 1e6
+            out.append({"symbol": m.group(1), "timeframe": m.group(2), "time": iso(datetime.fromtimestamp(t, timezone.utc)),
+                        "open": px, "high": px + 0.0005, "low": px - 0.0005, "close": px + 0.0001, "tickVolume": 42,
+                        "spread": 8, "volume": 0})
+            t -= step
+        return httpx.Response(200, json=out)
+
+
+def settings_for(tmp_path, **over) -> Settings:
+    base = dict(_env_file=None, database_url=f"sqlite:///{(tmp_path / 'm.db').as_posix()}", data_dir=tmp_path / "data",
+                log_dir=tmp_path / "logs", market_data_backend="metaapi", metaapi_token=TOKEN, metaapi_account_id=ACCOUNT,
+                enabled_instruments=["EURUSD", "XAUUSD"], enabled_timeframes=["H1", "M5"], historical_candle_count=50)
+    base.update(over)
+    return Settings(**base)
+
+
+def gateway(tmp_path, fake: FakeMetaApi, **over) -> MetaApiGateway:
+    return MetaApiGateway(settings_for(tmp_path, **over), transport=httpx.MockTransport(fake))
+
+
+# --------------------------------------------------------------------------- connect / safety
+def test_connects_to_a_demo_account(tmp_path):
+    fake = FakeMetaApi()
+    with gateway(tmp_path, fake) as gw:
+        r = gw.report
+        assert (r.login, r.server, r.trade_mode, r.currency, r.leverage) == (12345678, "Exness-MT5Trial", "DEMO", "USD", 200)
+        assert "london" in r.terminal_name and gw.investor_mode is True
+        assert gw.verify_clock([], now_utc=NOW).status == "ok"
+        assert gw.verify_clock([], now_utc=NOW + timedelta(hours=2)).status == "mismatch"
+    assert not gw.connected
+
+
+@pytest.mark.parametrize("kind,name", [("ACCOUNT_TRADE_MODE_REAL", "REAL"), ("ACCOUNT_TRADE_MODE_CONTEST", "CONTEST")])
+def test_non_demo_account_is_refused(tmp_path, kind, name):
+    gw = gateway(tmp_path, FakeMetaApi(account_type=kind))
+    with pytest.raises(NonDemoAccountError, match=name):
+        gw.connect()
+    assert not gw.connected
+
+
+@pytest.mark.parametrize("over,match", [({"state": "UNDEPLOYED"}, "not DEPLOYED"),
+                                        ({"status": "DISCONNECTED_FROM_BROKER"}, "DISCONNECTED_FROM_BROKER")])
+def test_undeployed_or_disconnected_account_is_explained(tmp_path, over, match):
+    with pytest.raises(MT5ConnectionError, match=match):
+        gateway(tmp_path, FakeMetaApi(**over)).connect()
+
+
+def test_investor_password_can_be_required(tmp_path):
+    with pytest.raises(MT5ConnectionError, match="investor"):
+        gateway(tmp_path, FakeMetaApi(investor=False), metaapi_require_investor=True).connect()
+    with gateway(tmp_path, FakeMetaApi(investor=True), metaapi_require_investor=True) as gw:
+        assert gw.connected
+
+
+def test_bad_token_gives_a_clear_error_without_the_token(tmp_path):
+    s = settings_for(tmp_path, metaapi_token="wrong-token-value")
+    with pytest.raises(MT5ConnectionError, match="401") as err:
+        MetaApiGateway(s, transport=httpx.MockTransport(FakeMetaApi())).connect()
+    assert "wrong-token-value" not in str(err.value)
+
+
+def test_missing_settings_are_reported(tmp_path):
+    with pytest.raises(MT5ConnectionError, match="METAAPI_TOKEN"):
+        MetaApiGateway(settings_for(tmp_path, metaapi_token=None))
+
+
+def test_only_get_requests_on_read_paths_and_token_only_in_header(tmp_path):
+    fake = FakeMetaApi()
+    with gateway(tmp_path, fake) as gw:
+        gw.symbol_spec("XAUUSDm"), gw.tick("XAUUSDm"), gw.copy_rates("XAUUSDm", "H1", 0, 5)
+        gw.account_snapshot(), gw.deals(NOW - timedelta(days=5), NOW), gw.pending_orders()
+        with pytest.raises(ReadOnlyViolation):
+            gw.api.read("/trade")
+        with pytest.raises(ReadOnlyViolation):
+            gw.api.read("/../deploy")
+    assert fake.requests and {r.method for r in fake.requests} == {"GET"}
+    assert all(TOKEN not in str(r.url) for r in fake.requests)
+
+
+def test_http_client_has_no_way_to_send_anything_but_get():
+    public = {n for n in dir(MetaApiHttp) if not n.startswith("__")}
+    assert not any(re.search(r"post|put|patch|delete|deploy|trade", n, re.I) for n in public)
+    src = (PKG / "gateways" / "metaapi_gateway.py").read_text(encoding="utf-8")
+    assert not re.search(r"\.(post|put|patch|delete|request|send|stream)\(", src)
+
+
+def test_open_gateway_follows_the_setting(tmp_path):
+    assert isinstance(open_gateway(settings_for(tmp_path)), MetaApiGateway)
+    s = settings_for(tmp_path, market_data_backend="mt5")
+    try:
+        gw = open_gateway(s)
+    except Exception as exc:   # the MetaTrader5 package is Windows-only: the MT5 gateway says so
+        assert "MetaTrader5" in str(exc) or "Windows" in str(exc)
+    else:
+        assert isinstance(gw, MT5Gateway)
+
+
+# --------------------------------------------------------------------------- market data
+def test_symbol_spec_and_tick_in_mt5_shapes(tmp_path):
+    with gateway(tmp_path, FakeMetaApi()) as gw:
+        spec = gw.symbol_spec("XAUUSDm")
+        assert spec["point"] == 0.001 and spec["contract_size"] == 100 and spec["trade_mode"] == "FULL"
+        assert spec["spread_points"] == pytest.approx(120.0) and spec["trading_available"] is True
+        assert gw.symbol_spec("NOPE") is None
+        t = gw.tick("XAUUSDm")
+        assert t["bid"] == 2650.123 and t["spread_points"] == pytest.approx(120.0)
+        assert t["ts_utc"] == NOW - timedelta(seconds=2) and t["mt5_time_msc"] == int((NOW - timedelta(seconds=2)).timestamp() * 1000)
+        assert gw.tick("NOPE") is None
+
+
+def test_copy_rates_pages_back_past_1000_and_returns_oldest_first(tmp_path):
+    fake = FakeMetaApi(history=1500)
+    with gateway(tmp_path, fake) as gw:
+        rates = gw.copy_rates("EURUSDm", "M5", 0, 1200)
+        assert len(rates) == 1200
+        times = list(rates["time"])
+        assert times == sorted(times) and len(set(times)) == 1200
+        assert times[-1] == int(NOW.timestamp()) // 300 * 300                    # newest = the forming candle
+        assert all(t2 - t1 == 300 for t1, t2 in zip(times, times[1:]))
+        all_bars = gw.copy_rates("EURUSDm", "M5", 0, 5000)
+        assert len(all_bars) == 1500                                            # stops when history runs out
+        assert gw.copy_rates("NOPE", "M5", 0, 10) is None
+    candle_calls = [r for r in fake.requests if "candles" in r.url.path]
+    assert all(int(r.url.params["limit"]) <= 1000 for r in candle_calls)
+
+
+def test_collector_drops_the_forming_candle_with_utc_times(tmp_path):
+    inst = InstrumentConfig("EURUSD", "EURUSDm", "forex")
+    with gateway(tmp_path, FakeMetaApi()) as gw:
+        batch = collect_candles(gw, inst, "H1", 10, exclude_forming=True, now_utc=NOW)
+    assert len(batch.candles) == 10 and batch.excluded_forming == 1
+    assert batch.candles["ts_utc"].max() == datetime(2026, 12, 15, 13, 0, tzinfo=timezone.utc)
+
+
+# --------------------------------------------------------------------------- account
+def test_account_snapshot_deals_and_orders_in_mt5_field_names(tmp_path):
+    with gateway(tmp_path, FakeMetaApi()) as gw:
+        a = gw.account_snapshot()
+        assert a["trade_mode"] == 0 and a["margin_free"] == 9925.5 and a["profit"] == 25.5 and a["login"] == 12345678
+        deals = gw.deals(NOW - timedelta(days=5), NOW)
+        assert [d["type"] for d in deals] == [2, 0, 1] and [d["entry"] for d in deals] == [None, 0, 1]
+        assert deals[1]["position_id"] == 555 and deals[1]["sl"] == 2590.0
+        orders = gw.pending_orders()
+        assert orders[0]["type"] == 3 and orders[0]["ticket"] == 9001 and orders[0]["time_expiration"] == 0
+
+
+# --------------------------------------------------------------------------- cloud feed (worker step)
+def test_broker_feed_is_off_unless_metaapi_is_configured(tmp_path):
+    assert enabled(settings_for(tmp_path))
+    assert not enabled(settings_for(tmp_path, market_data_backend="mt5"))
+    assert not enabled(settings_for(tmp_path, metaapi_token=None))
+    assert not enabled(settings_for(tmp_path, metaapi_cloud_feed=False))
+    s = settings_for(tmp_path, market_data_backend="mt5")
+    eng = engine_from_settings(s)
+    init_database(eng)
+    assert BrokerFeed(eng, s).run()["outcome"] == "off"
+
+
+def test_broker_feed_stores_prices_account_and_candles_without_files(tmp_path):
+    s = settings_for(tmp_path)
+    eng = engine_from_settings(s)
+    init_database(eng)
+    fake = FakeMetaApi()
+    factory = lambda st: MetaApiGateway(st, transport=httpx.MockTransport(fake))   # noqa: E731
+    feed = BrokerFeed(eng, s, gateway_factory=factory, clock=lambda: NOW)
+    out = feed.run()
+    assert out["outcome"] == "updated" and out["ticks"] == 2, out
+    assert out["account"]["login"] == 12345678 and out["account"]["pending"] == 1
+    assert out["candles"]["status"] == "success" and out["candles"]["stored"] > 0
+    with session_scope(eng) as ses:
+        ticks = ses.execute(select(MarketTick)).scalars().all()
+        assert {t.source for t in ticks} == {"mt5"} and len(ticks) == 2
+        assert ses.execute(select(MarketCandle).where(MarketCandle.timeframe == "H1")).scalars().first() is not None
+        snap = ses.execute(select(AccountSnapshot)).scalars().one()
+        assert snap.trade_mode == "DEMO" and snap.equity == 10025.5
+        assert len(ses.execute(select(AccountDeal)).scalars().all()) == 3
+        trade = ses.execute(select(TradeRecord)).scalars().one()
+        assert trade.status == "closed"
+        assert ses.execute(select(AccountOrder)).scalars().one().order_type == "sell_limit"
+    assert not (tmp_path / "data").exists()                       # no parquet snapshots on a read-only disk
+    # the next minute: prices and account again, candles not due yet
+    again = BrokerFeed(eng, s, gateway_factory=factory, clock=lambda: NOW + timedelta(minutes=1)).run()
+    assert "candles" not in again and again["ticks"] == 2
+    assert {r.method for r in fake.requests} == {"GET"}
+
+
+def test_broker_feed_refuses_a_real_account_and_stores_nothing(tmp_path):
+    s = settings_for(tmp_path)
+    eng = engine_from_settings(s)
+    init_database(eng)
+    fake = FakeMetaApi(account_type="ACCOUNT_TRADE_MODE_REAL")
+    out = BrokerFeed(eng, s, gateway_factory=lambda st: MetaApiGateway(st, transport=httpx.MockTransport(fake)),
+                     clock=lambda: NOW).run()
+    assert out["outcome"] == "failed" and "REAL" in out["error"]
+    with session_scope(eng) as ses:
+        assert ses.execute(select(MarketTick)).first() is None
+        assert ses.execute(select(AccountSnapshot)).first() is None
+
+
+def test_worker_runs_the_broker_feed_step_first_when_configured(tmp_path, monkeypatch):
+    from aurum.orchestration.worker import Worker
+
+    class Svc:
+        settings = settings_for(tmp_path)
+        repo = type("R", (), {"engine": None})()
+
+        def ensure_ready(self):
+            pass
+
+        def config(self):
+            from types import SimpleNamespace
+            return SimpleNamespace(approval_responses=SimpleNamespace(expire_overdue_requests=False),
+                                   health=SimpleNamespace(interval_seconds=10**9))
+
+        bridge_sources = deliver_due = run_due_schedules = dispatch_due = sweep_timeouts = lambda self: {}
+
+    w = Worker(Svc())
+    order = []
+    monkeypatch.setattr(w, "_broker_feed", lambda: order.append("broker_feed") or {"outcome": "updated"})
+    monkeypatch.setattr(w, "_outcomes_due", lambda: False)
+    monkeypatch.setattr(w, "_history_merge_due", lambda: False)
+    monkeypatch.setattr(w, "_health_due", lambda interval: False)
+    out = w.tick()
+    assert list(out)[0] == "broker_feed" and order == ["broker_feed"]
+
+
+def test_diagnose_metaapi_reports_each_step(tmp_path):
+    from aurum.diagnostics import OK, diagnose_metaapi
+    inst = [InstrumentConfig("XAUUSD", "XAUUSDm", "metal"), InstrumentConfig("US30", "US30x", "index")]
+    steps = diagnose_metaapi(settings_for(tmp_path), inst, transport=httpx.MockTransport(FakeMetaApi()))
+    by = {s.name: s for s in steps}
+    assert by["connect"].status == OK and by["read-only password"].status == OK
+    assert by["symbol XAUUSDm"].status == OK and by["symbol US30x"].status == "failed"
+    assert all(TOKEN not in s.detail for s in steps)

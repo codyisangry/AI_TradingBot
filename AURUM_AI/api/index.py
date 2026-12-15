@@ -5,7 +5,8 @@ Every /api/v1/* request is rewritten here (vercel.json). Settings come from the 
 
 What runs here: the API and everything it reads from or writes to the database. What does not: MetaTrader 5 (Windows
 only), the Module 01 collector and the long-running workers. Those keep running on the MT5 machine and write to the same
-database, so the deployed API sees their data.
+database, so the deployed API sees their data. Exception: with MARKET_DATA_BACKEND=metaapi the Module 08 worker step
+``broker_feed`` reads the MT5 DEMO account here through MetaApi's cloud API, so no MT5 machine is needed.
 """
 from __future__ import annotations
 
@@ -25,7 +26,8 @@ from aurum.logging_config import setup_logging  # noqa: E402
 settings = get_settings()
 _secrets = [x.get_secret_value() for x in (settings.mt5_password, settings.db_password, settings.database_url,
                                            settings.aurum_admin_api_key, settings.economic_calendar_api_key,
-                                           settings.fred_api_key, settings.twelve_data_api_key) if x is not None]
+                                           settings.fred_api_key, settings.twelve_data_api_key, settings.metaapi_token)
+            if x is not None]
 setup_logging(settings.log_level, None, _secrets)   # console only: the deployment's disk is read-only
 log = logging.getLogger("aurum.vercel")
 

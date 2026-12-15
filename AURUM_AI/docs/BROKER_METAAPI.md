@@ -1,0 +1,102 @@
+# Broker connection through MetaApi (no Windows PC)
+
+By default, AURUM reads the broker through the `MetaTrader5` Python package, which only runs on Windows next to an MT5
+terminal. With `MARKET_DATA_BACKEND=metaapi`, AURUM reads **the same MT5 demo account** through
+[MetaApi](https://metaapi.cloud). MetaApi runs the MT5 terminal in its cloud and offers it as an HTTPS API. With this
+backend:
+
+* the hosted API (Vercel) reads prices, candles and the account by itself, once a minute, so no PC needs to stay on;
+* every Module 01 command (`check`, `diagnose`, `collect`, `stream-ticks`, `sync-account`, `specs`) runs on macOS or
+  Linux as well as Windows;
+* your broker, account and symbol names stay as they are (for example the Exness demo symbols `XAUUSDm` and `US30m`).
+
+**It reads only, and only DEMO accounts.** The gateway can send nothing but GET requests, and only to a fixed list of
+read paths. It never calls MetaApi's trade, deploy or undeploy endpoints. It refuses REAL and CONTEST accounts on every
+connection. Connect the account to MetaApi with its **investor (read-only) password**, so the broker itself refuses
+any trade. Set `METAAPI_REQUIRE_INVESTOR=true` to make AURUM refuse the connection when MetaApi cannot confirm that
+password was used. Module 09 (execution) is not built, and nothing here places an order.
+
+## Set up
+
+1. Create an account at app.metaapi.cloud.
+2. Under **Accounts**, add your MT5 demo account: its login, the **investor password**, and the server name shown in
+   MT5 (for example `Exness-MT5Trial`). Choose a region (for example London or New York) and deploy the account. Wait
+   until its status shows *Connected*.
+3. Copy the account's **id** from the account page.
+4. Under **API access**, create a token. A token limited to this one account and to read access is enough.
+5. Set these values:
+   * **On your Mac or Linux machine**, in `AURUM_AI/.env`:
+     `MARKET_DATA_BACKEND=metaapi`, `METAAPI_TOKEN=...`, `METAAPI_ACCOUNT_ID=...`
+   * **On the hosted API**, add the same three as environment variables of the `aurum-api` Vercel project. Mark
+     `METAAPI_TOKEN` as *Sensitive*, then redeploy. The worker tick (Supabase pg_cron, once a minute) then runs the
+     `broker_feed` step.
+6. Check the connection: `python -m aurum.cli diagnose --no-db`. It lists the account, whether the investor password
+   is in use, the server time, and every broker symbol from `config/instruments.yaml`.
+
+## How it works
+
+`aurum/gateways/metaapi_gateway.py` has the same methods as the MT5 gateway and returns the same shapes, so the
+collector, the quote stream and the account mirror run unchanged. `aurum/gateways/__init__.py::open_gateway` picks
+the gateway from `MARKET_DATA_BACKEND`.
+
+| AURUM needs | MetaApi REST call |
+| --- | --- |
+| Account lookup (region, deployed, connected) | `GET mt-provisioning-api-v1/users/current/accounts/{id}` |
+| DEMO check, balance, equity, margin | `GET mt-client-api-v1/.../account-information` |
+| Symbol specification | `GET .../symbols/{symbol}/specification` |
+| Bid / ask | `GET .../symbols/{symbol}/current-price` |
+| Candles (1,000 per request, paged back) | `GET mt-market-data-client-api-v1/.../historical-market-data/symbols/{symbol}/timeframes/{tf}/candles` |
+| Deal history | `GET .../history-deals/time/{from}/{to}` |
+| Pending orders (listed, never changed) | `GET .../orders` |
+| Clock check | `GET .../server-time` |
+
+* **Times:** MetaApi returns UTC times, so this backend needs no broker time zone, and `MT5_SERVER_TIMEZONE` does not
+  apply to it. Rows it writes keep `mt5_time` as a UTC epoch. The MT5 package writes a broker-server epoch instead.
+* **Source:** the rows are labelled `source = "mt5"`, because they are the broker's own prices from the same MT5
+  server. That is why the Twelve Data backup feed ([BACKUP_PRICES.md](BACKUP_PRICES.md)) stays idle while MetaApi
+  sends prices.
+* **Cloud feed** (`aurum/collectors/broker_feed.py`, worker step `broker_feed`): on every tick it stores the latest
+  bid/ask, a balance/equity snapshot, the deal history of the last `METAAPI_ACCOUNT_LOOKBACK_DAYS`, and the pending
+  orders. Every `COLLECTION_INTERVAL_SECONDS` it also runs the normal collection of specs, candles and validation.
+  That collection writes no parquet snapshots, because the hosted API's disk is read-only. A non-DEMO account stops
+  the pass before anything is stored.
+* **On a Mac:** the commands are the same as on Windows, for example `python -m aurum.cli collect --loop` and
+  `python -m aurum.cli stream-ticks --interval 5`. The Windows supervisor `scripts/run_collector.py` is not needed.
+  Use a quote interval of a few seconds, because each quote is one HTTPS request. When the hosted API already runs the
+  cloud feed, you don't need to run anything on the Mac.
+
+## Configuration
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `MARKET_DATA_BACKEND` | `mt5` | `mt5`: the MetaTrader5 package (Windows). `metaapi`: MetaApi's cloud API |
+| `METAAPI_TOKEN` | none | MetaApi API token. Secret: it is sent in a header only and masked in logs |
+| `METAAPI_ACCOUNT_ID` | none | The MetaApi account id, not the MT5 login |
+| `METAAPI_REGION` | the account's own | Override only if MetaApi does not report a region |
+| `METAAPI_DOMAIN` | `agiliumtrade.agiliumtrade.ai` | MetaApi provisioning domain |
+| `METAAPI_TIMEOUT_SECONDS` | 20 | Per request |
+| `METAAPI_REQUIRE_INVESTOR` | false | Refuse to connect unless MetaApi confirms the investor (read-only) password |
+| `METAAPI_CLOUD_FEED` | true | Hosted API: run the `broker_feed` worker step |
+| `METAAPI_ACCOUNT_LOOKBACK_DAYS` | 30 | Deal history window read on each pass |
+
+## Cost and limits
+
+MetaApi charges for running the cloud terminal, by account and by hour. Its pricing page lists a free allowance for
+testing. Check the current terms at metaapi.cloud before you leave the feed running. The per-person MT5 link
+(`/api/v1/mt5`, [MT5_ACCOUNT_LINK.md](MT5_ACCOUNT_LINK.md)) still uses terminal slots on a Windows PC and is not
+covered by this backend.
+
+## Tests
+
+`tests/test_metaapi_gateway.py` replaces MetaApi with an httpx `MockTransport`. The tests cover:
+
+* the DEMO, REAL and CONTEST checks, undeployed and disconnected accounts, the investor-password option and a bad token;
+* that only GET requests are made, only to allowlisted paths, with the token never in a URL;
+* the mapping of specifications, ticks, candles (paging past 1,000) and the account, deals and orders into the MT5
+  shapes, including the account mirror built from them;
+* the cloud feed end to end on SQLite (no files written, candles only when due, a REAL account stores nothing), and
+  that the worker runs it first;
+* `diagnose` for this backend.
+
+These tests do not reach MetaApi itself. The REST paths follow MetaApi's documentation. The first run against a real
+account is the live check: run `python -m aurum.cli diagnose --no-db`.

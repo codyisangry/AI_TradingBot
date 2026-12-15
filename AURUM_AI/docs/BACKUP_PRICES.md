@@ -6,6 +6,10 @@ site updating from the cloud until the PC is back.
 
 It reads market data only. It cannot place, change or close a trade, and it never connects to MT5.
 
+With `MARKET_DATA_BACKEND=metaapi` ([BROKER_METAAPI.md](BROKER_METAAPI.md)) the hosted API reads the broker itself
+through MetaApi. Those prices are stored as `source = "mt5"`, so this backup feed stays idle while MetaApi is working
+and takes over only if MetaApi stops sending prices.
+
 ## How it works
 
 The hosted API runs the feed in its once-a-minute worker pass (`POST /orchestration/worker/tick`, called by Supabase

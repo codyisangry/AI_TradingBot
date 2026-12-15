@@ -51,6 +51,19 @@ class Settings(BaseSettings):
     mt5_server_timezone: str = "Etc/UTC"
     mt5_portable: bool = False            # start the terminal with /portable (used by the per-person terminal slots)
 
+    # Where Module 01 reads the broker from. "mt5": the MetaTrader5 Python package and a local terminal (Windows only).
+    # "metaapi": the same MT5 DEMO account through MetaApi's cloud REST API (works on macOS, Linux and the hosted API).
+    # Read-only and DEMO-only either way. METAAPI_TOKEN is a secret: never logged or returned.
+    market_data_backend: Literal["mt5", "metaapi"] = "mt5"
+    metaapi_token: SecretStr | None = None
+    metaapi_account_id: str | None = None
+    metaapi_domain: str = "agiliumtrade.agiliumtrade.ai"     # provisioning API domain; the client domain is looked up
+    metaapi_region: str | None = None                        # blank = the account's own region from MetaApi
+    metaapi_timeout_seconds: float = Field(20, gt=0, le=120)
+    metaapi_require_investor: bool = False                   # refuse a connection made with the master password
+    metaapi_cloud_feed: bool = True                          # hosted API: the worker reads prices + account itself
+    metaapi_account_lookback_days: int = Field(30, ge=1, le=3650)
+
     # Per-person MT5 link: after signing in, a person authorises their own DEMO account and AURUM mirrors it read-only
     # through a dedicated terminal copy ("slot"). 0 slots = the feature is off. Create slots with
     # `python -m aurum.cli mt5-slots setup --count N`. Broker passwords are only ever held in the connector's memory.
@@ -192,7 +205,7 @@ class Settings(BaseSettings):
 
     @field_validator("mt5_login", "mt5_terminal_path", "mt5_server", "mt5_password", "database_url",
                      "aurum_admin_api_key", "economic_calendar_provider", "economic_calendar_api_key",
-                     "economic_calendar_base_url", "fred_api_key", "twelve_data_api_key", "risk_max_per_trade_pct", "risk_max_daily_loss_pct",
+                     "economic_calendar_base_url", "fred_api_key", "twelve_data_api_key", "metaapi_token", "metaapi_account_id", "metaapi_region", "risk_max_per_trade_pct", "risk_max_daily_loss_pct",
                      "risk_max_open_positions", "risk_max_total_exposure_pct", "risk_max_correlated_exposure_pct", "anthropic_api_key", "openai_api_key", "ai_provider_model", "ai_provider_base_url",
                      "ai_review_monthly_budget_usd", "approvals_events_webhook_url", "smtp_host", "smtp_username",
                      "smtp_password", "smtp_from", "telegram_bot_token", "telegram_chat_id", "orchestration_service_token",

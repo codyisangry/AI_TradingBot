@@ -43,4 +43,6 @@ truncated data, and requires identical results.
 ## Safety
 
 `test_decision_service_api.py` scans `aurum/decision/` for broker calls such as `order_send`, `order_check` and
-`positions_get`. `tests/test_mt5_gateway.py` still proves the gateway refuses them.
+`positions_get`. `tests/test_mt5_gateway.py` still proves the gateway refuses them. `tests/test_metaapi_gateway.py`
+proves the MetaApi gateway sends only GET requests to an allowlist of read paths and refuses non-DEMO accounts
+([BROKER_METAAPI.md](BROKER_METAAPI.md)).
