@@ -45,4 +45,5 @@ truncated data, and requires identical results.
 `test_decision_service_api.py` scans `aurum/decision/` for broker calls such as `order_send`, `order_check` and
 `positions_get`. `tests/test_mt5_gateway.py` still proves the gateway refuses them. `tests/test_metaapi_gateway.py`
 proves the MetaApi gateway sends only GET requests to an allowlist of read paths and refuses non-DEMO accounts
-([BROKER_METAAPI.md](BROKER_METAAPI.md)).
+([BROKER_METAAPI.md](BROKER_METAAPI.md)). `tests/test_live_quotes.py` covers the live MetaApi dashboard quotes and
+that a future-dated stored tick is never shown as the latest price.

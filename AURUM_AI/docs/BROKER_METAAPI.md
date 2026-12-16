@@ -68,6 +68,15 @@ the gateway from `MARKET_DATA_BACKEND`.
   `METAAPI_FEED_DEADLINE_SECONDS`. Instruments it skips are collected on the next ticks, which also spreads the first
   download of `HISTORICAL_CANDLE_COUNT` candles over a few ticks. A non-DEMO account stops the pass before anything is
   stored.
+* **Live quotes on the dashboard** (`aurum/api/live_quotes.py`): the worker stores prices only once per tick, so
+  stored quotes alone would move every couple of minutes. With this backend, `GET /api/v1/market/quotes` and the quote
+  stream `/api/v1/market/stream/quotes` also read MetaApi's current price, at most once every
+  `METAAPI_LIVE_QUOTE_SECONDS` per server instance, and show it when it is newer than the stored tick. The stream
+  checks every second, so the dashboard follows the broker within a few seconds. These live reads use the same GET
+  `current-price` path, write nothing to the database, and fall back to the stored quotes if MetaApi does not answer
+  (a failed connection is retried after 60 s). `METAAPI_LIVE_QUOTES=false` turns them off.
+* **Wrong-clock ticks:** a stored tick more than 2 minutes in the future (for example from a broker time zone leaking
+  through) is never shown as the latest price and does not count for the feed status, so it cannot hide newer ticks.
 * **On a Mac:** the commands are the same as on Windows, for example `python -m aurum.cli collect --loop` and
   `python -m aurum.cli stream-ticks --interval 5`. The Windows supervisor `scripts/run_collector.py` is not needed.
   Use a quote interval of a few seconds, because each quote is one HTTPS request. When the hosted API already runs the
@@ -88,6 +97,8 @@ the gateway from `MARKET_DATA_BACKEND`.
 | `METAAPI_ACCOUNT_LOOKBACK_DAYS` | 30 | Deal history window read on each pass |
 | `METAAPI_FEED_BUDGET_SECONDS` | 30 | Hosted API: no new instrument's candles are started after this many seconds of a pass |
 | `METAAPI_FEED_DEADLINE_SECONDS` | 48 | Hosted API: no MetaApi request is sent after this many seconds, so the 60 s tick finishes |
+| `METAAPI_LIVE_QUOTES` | true | Quotes and the quote stream read MetaApi's current price as well as the stored ticks |
+| `METAAPI_LIVE_QUOTE_SECONDS` | 2 | At most one live price read per this many seconds, shared by every open dashboard |
 
 ## Cost and limits
 
@@ -109,6 +120,10 @@ covered by this backend.
 * quote and candle times that arrive an hour ahead are corrected, and correct times are left alone;
 * the time budget: instruments past the budget wait for the next tick, and no request is sent after the deadline;
 * `diagnose` for this backend.
+
+`tests/test_live_quotes.py` covers the live dashboard quotes with a fake gateway: the live price replaces an older
+stored tick, reads are rate-limited and share one connection, a MetaApi failure falls back to stored quotes, live
+quotes are on only with this backend, and a future-dated stored tick is never the latest quote.
 
 These tests do not reach MetaApi itself. The REST paths follow MetaApi's documentation. They were confirmed live on
 2026-12-16: every read path answered 200 for an Exness MT5 demo through the London region. To check your own account,

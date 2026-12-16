@@ -47,7 +47,9 @@ async def quote_events(mq: MarketQueries, is_disconnected: Callable[[], Awaitabl
 
 def build_router(state: Any) -> APIRouter:
     r = APIRouter()
-    mq = MarketQueries(state.engine)
+    from aurum.api.live_quotes import shared_live_quotes
+    # With MARKET_DATA_BACKEND=metaapi, quotes and the quote stream follow MetaApi's live price (read-only).
+    mq = MarketQueries(state.engine, live=shared_live_quotes(state.settings, state.engine))
 
     @r.get("/instruments")
     def instruments() -> list[dict[str, Any]]:
@@ -115,7 +117,8 @@ def build_router(state: Any) -> APIRouter:
     async def stream_quotes(request: Request, symbols: str | None = None) -> StreamingResponse:
         """Server-Sent Events: `event: quote` with a Quote JSON whenever a stored quote changes.
 
-        Quotes come from the database, so this works with `aurum.cli stream-ticks` writing ticks from MT5.
+        Quotes come from the database, so this works with `aurum.cli stream-ticks` writing ticks from MT5. With
+        MARKET_DATA_BACKEND=metaapi the live MetaApi price (read every METAAPI_LIVE_QUOTE_SECONDS) is laid over them.
         """
         wanted = [s for s in symbols.split(",") if s] if symbols else None
         return StreamingResponse(quote_events(mq, request.is_disconnected, wanted), media_type="text/event-stream",
