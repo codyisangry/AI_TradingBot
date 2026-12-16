@@ -56,10 +56,17 @@ Never put passwords, database URLs or API keys in `VITE_*` variables: they are c
 ## Notes and limits
 
 * **Site times out in some countries.** A few ISPs (reported in Nigeria, among others) block or drop traffic to
-  `*.vercel.app`: the browser shows `ERR_TIMED_OUT` or "server stopped responding" while the site loads everywhere else.
-  Confirm with a VPN or Cloudflare's 1.1.1.1 app. Lasting fix: serve the dashboard from your own domain (Vercel →
-  Project → Settings → Domains), ideally proxied through Cloudflare so visitors connect to Cloudflare's addresses
-  instead of Vercel's. The proxy reaches `AURUM_BACKEND_URL` server-to-server, so only the dashboard needs the domain.
+  Vercel's addresses: the browser shows `ERR_TIMED_OUT` or "server stopped responding" while the site loads everywhere
+  else. Confirm with a VPN or Cloudflare's 1.1.1.1 app. A custom domain pointed straight at Vercel may not help (it
+  resolves to the same addresses). The fix used here is a free Cloudflare Worker mirror, `cloudflare/worker.js`:
+  1. Sign up at dash.cloudflare.com (free plan; no card needed).
+  2. **Workers & Pages → Create → Create Worker**, name it (e.g. `aurum`), **Deploy**.
+  3. **Edit code**, replace everything with the contents of `cloudflare/worker.js`, **Deploy**.
+  4. Open `https://aurum.<your-subdomain>.workers.dev` and sign in as usual.
+  The Worker forwards every request (pages, assets and `/api/v1/*`) to the Vercel dashboard server-to-server, so visitors
+  only connect to Cloudflare. Sign-in works because the session cookie has no `Domain` and belongs to whichever address
+  served it. Set the Worker variable `UPSTREAM` to use another dashboard address. Nothing needs changing on Vercel.
+  Tests: `cloudflare/worker.test.ts` (runs with `npm test`).
 * Deep links (`/approvals/123`) work: every non-`/api/` path falls back to `index.html`.
 * The backend's sign-in rate limit is per client address. Behind the proxy, requests arrive from Vercel's addresses, so
   many people signing in at the same moment can share one limit (10/min). Fine for a small team.
