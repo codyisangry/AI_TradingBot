@@ -12,7 +12,7 @@ export function useCanLinkMt5(): boolean {
 
 /** This sign-in session's link. Polls quickly while it is changing state, slowly once settled. */
 export function useMt5Connection() {
-  const enabled = useCanLinkMt5();
+  const enabled = useMt5LinkAvailable();
   return useQuery({
     queryKey: KEY,
     queryFn: ({ signal }) => getMt5Connection(signal),
@@ -27,6 +27,17 @@ export function useMt5Connection() {
 
 export function useMt5ServerStatus(enabled: boolean) {
   return useQuery({ queryKey: ['mt5-status'], queryFn: ({ signal }) => getMt5Status(signal), enabled, retry: false, staleTime: 15_000 });
+}
+
+/**
+ * Whether this backend can link a person's own MT5 account: it needs MT5 terminal slots on a Windows PC. A backend fed by
+ * the MetaApi cloud bridge (or any backend without slots) answers `enabled: false`, and then nobody is asked to link an
+ * account. An unreachable or failing status check counts as "not available" too.
+ */
+export function useMt5LinkAvailable(): boolean {
+  const can = useCanLinkMt5();
+  const status = useMt5ServerStatus(can);
+  return can && status.data?.enabled === true;
 }
 
 export function useMt5Connect() {

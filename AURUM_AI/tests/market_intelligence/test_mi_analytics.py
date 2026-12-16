@@ -164,3 +164,17 @@ def test_feed_failure_is_reported_not_filled():
     items, errors = OfficialFeedProvider(feeds, mock_http(h)).fetch()
     assert len(items) == 1 and items[0]["source_type"] == "official_announcement" and items[0]["currencies"] == ["USD"]
     assert [e["feed"] for e in errors] == ["bad_feed"]
+
+
+@pytest.mark.parametrize("raw,clean", [
+    ("https://www.ecb.europa.eu//press/pr/date/2026/html/ecb.pr261214~b573aaf2f2.en.html",
+     "https://www.ecb.europa.eu/press/pr/date/2026/html/ecb.pr261214~b573aaf2f2.en.html"),
+    ("https://www.federalreserve.gov/newsevents/pressreleases/monetary20261028a.htm?x=a//b",
+     "https://www.federalreserve.gov/newsevents/pressreleases/monetary20261028a.htm?x=a//b"),
+    (" https://a.example/x ", "https://a.example/x"),
+    ("", ""),
+    (None, None),
+])
+def test_feed_links_with_doubled_slashes_are_tidied(raw, clean):
+    from aurum.market_intelligence.news import clean_url
+    assert clean_url(raw) == clean
