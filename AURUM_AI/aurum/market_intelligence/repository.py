@@ -26,6 +26,7 @@ from aurum.database.connection import session_scope
 from aurum.market_intelligence import db_models as M
 from aurum.market_intelligence.config import MODULE_VERSION, MIConfig
 from aurum.market_intelligence.economic_calendar import VALUE_FIELDS, EconomicEvent, visible_event
+from aurum.market_intelligence.news import clean_url
 
 log = logging.getLogger(__name__)
 UTC = timezone.utc
@@ -554,6 +555,8 @@ class MiRepository:
             q = q.where(M.MarketNews.published_at >= since)
         with session_scope(self.engine) as s:
             rows = [{c.name: getattr(r, c.name) for c in M.MarketNews.__table__.columns} for r in s.execute(q).scalars()]
+        for r in rows:  # rows saved before clean_url existed keep their raw link in the table
+            r["url"] = clean_url(r.get("url"))
         if currencies:
             want = {c.upper() for c in currencies}
             rows = [r for r in rows if want & set(r.get("currencies") or [])]

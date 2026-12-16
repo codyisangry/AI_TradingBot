@@ -12,10 +12,12 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import re
 import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from typing import Any
+from urllib.parse import urlsplit, urlunsplit
 
 from aurum.market_intelligence.http import HttpClient, ProviderError
 
@@ -40,6 +42,17 @@ def _pubdate(s: str | None) -> datetime | None:
             return None
 
 
+def clean_url(url: str | None) -> str | None:
+    """Collapse repeated slashes in a link's path. Some publishers' feeds (the ECB's press RSS) emit
+    ``https://www.ecb.europa.eu//press/...``; the link is shown as-is in the dashboard, so tidy it once here."""
+    if not url:
+        return url
+    parts = urlsplit(url.strip())
+    if not parts.scheme or "//" not in parts.path:
+        return url.strip()
+    return urlunsplit(parts._replace(path=re.sub(r"/{2,}", "/", parts.path)))
+
+
 def parse_rss(xml_text: str) -> list[dict[str, Any]]:
     root = ET.fromstring(xml_text.lstrip("﻿").strip())
     items = root.findall(".//item")
@@ -49,7 +62,7 @@ def parse_rss(xml_text: str) -> list[dict[str, Any]]:
         link = (it.findtext("link") or "").strip()
         if not title or not link:
             continue
-        out.append({"headline": title, "url": link, "guid": (it.findtext("guid") or link).strip(),
+        out.append({"headline": title, "url": clean_url(link), "guid": (it.findtext("guid") or link).strip(),
                     "published_at": _pubdate(it.findtext("pubDate") or it.findtext("{http://purl.org/dc/elements/1.1/}date")),
                     "description": (it.findtext("description") or "").strip()[:500] or None})
     return out

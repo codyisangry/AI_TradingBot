@@ -1,6 +1,6 @@
 import { Link2, Unlink } from 'lucide-react';
 import { StatusDot } from '@/components/common/StatusIndicator';
-import { useCanLinkMt5, useMt5Connection, useMt5Disconnect } from '@/hooks/useMt5Link';
+import { useMt5Connection, useMt5Disconnect, useMt5LinkAvailable } from '@/hooks/useMt5Link';
 import { useMt5Store } from '@/stores/mt5Store';
 import type { ConnectionState } from '@/types/system';
 import type { Mt5LinkStatus } from '@/services/mt5Service';
@@ -24,11 +24,12 @@ const WORD: Record<Mt5LinkStatus, string> = {
 
 /** The signed-in person's own MT5 link, in the top bar: status, and a way to link or unlink. */
 export function Mt5LinkChip() {
-  const can = useCanLinkMt5();
+  const available = useMt5LinkAvailable();
   const conn = useMt5Connection();
   const disconnect = useMt5Disconnect();
   const setPromptOpen = useMt5Store((s) => s.setPromptOpen);
-  if (!can || conn.isError) return null;
+  // Without MT5 terminal slots (MetaApi cloud feed) there is nothing to link, so there is no chip.
+  if (!available || conn.isError) return null;
   const link = conn.data?.connection ?? null;
   const live = !!link && (link.status === 'CONNECTED' || link.status === 'CONNECTING');
   const status = link?.status ?? 'DISCONNECTED';

@@ -39,6 +39,7 @@ Check it: `https://<backend-host>/api/v1/health` should return `{"status":"ok", 
 | `VITE_API_BASE_URL` | `/api/v1` | Same-origin: goes through the proxy. |
 | `VITE_ENABLE_MOCK_DATA` | `false` | `true` shows the labelled demo data instead of the backend. |
 | `VITE_REALTIME_URL` | *(empty)* or `off` | Empty = backend quote stream through the proxy. |
+| `AURUM_MT5_BACKEND_URL` | *(optional)* `https://<windows-mt5-pc>` | Where `/api/v1/mt5/*` (the per-person MT5 link) goes. Leave it unset, or set it to the same value as `AURUM_BACKEND_URL`, when no Windows MT5 PC is used (MetaApi cloud feed). Never point it at a *quick* tunnel (`*.trycloudflare.com`): that address dies with every `cloudflared` restart and the MT5 link then answers `502 BACKEND_UNREACHABLE`. |
 
 Never put passwords, database URLs or API keys in `VITE_*` variables: they are compiled into the public JavaScript.
 
@@ -47,12 +48,18 @@ Never put passwords, database URLs or API keys in `VITE_*` variables: they are c
 ## 3. Check
 
 * `https://<app>.vercel.app/api/v1/health` → backend health JSON (proves the proxy and `AURUM_BACKEND_URL`).
-* Open the site, sign in, and the **Connect your MT5 account** pop-up appears.
+* Open the site and sign in. With MT5 terminal slots on a Windows PC the **Connect your MT5 account** pop-up appears;
+  with the MetaApi cloud feed (no slots) it does not, because there is nothing to link.
 * If `AURUM_BACKEND_URL` is missing the API answers `503 BACKEND_NOT_CONFIGURED`; if the backend is down, `502
   BACKEND_UNREACHABLE`. The demo workspace still works in both cases.
 
 ## Notes and limits
 
+* **Site times out in some countries.** A few ISPs (reported in Nigeria, among others) block or drop traffic to
+  `*.vercel.app`: the browser shows `ERR_TIMED_OUT` or "server stopped responding" while the site loads everywhere else.
+  Confirm with a VPN or Cloudflare's 1.1.1.1 app. Lasting fix: serve the dashboard from your own domain (Vercel →
+  Project → Settings → Domains), ideally proxied through Cloudflare so visitors connect to Cloudflare's addresses
+  instead of Vercel's. The proxy reaches `AURUM_BACKEND_URL` server-to-server, so only the dashboard needs the domain.
 * Deep links (`/approvals/123`) work: every non-`/api/` path falls back to `index.html`.
 * The backend's sign-in rate limit is per client address. Behind the proxy, requests arrive from Vercel's addresses, so
   many people signing in at the same moment can share one limit (10/min). Fine for a small team.

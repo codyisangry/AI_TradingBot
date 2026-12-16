@@ -4,6 +4,11 @@ After a person signs in with their AURUM username and password, a **Connect your
 authorise their own MetaTrader 5 **DEMO** account (account number, broker server, password). AURUM then logs a dedicated
 terminal in to that account and mirrors it **read-only** (balance, equity, deals, positions) until they sign out.
 
+The pop-up and the "My MT5" chip in the top bar appear only when `GET /api/v1/mt5/status` answers `enabled: true`, i.e.
+the backend has ready terminal slots on a Windows PC. A backend without slots, such as the Vercel API fed by the MetaApi
+cloud bridge (`docs/BROKER_METAAPI.md`), answers `enabled: false`, and then nobody is asked to link an account; the same
+holds when the status check fails (for example an unreachable MT5 PC).
+
 ## How it works
 
 ```

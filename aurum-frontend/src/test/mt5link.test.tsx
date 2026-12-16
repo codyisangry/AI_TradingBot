@@ -17,6 +17,8 @@ const LINK = {
   lastSyncAt: null, disconnectedAt: null, disconnectReason: null,
 };
 
+const SLOTS = { enabled: true, slots: 2, readySlots: 2, freeSlots: 2 };
+
 function Shell() {
   return (
     <>
@@ -38,6 +40,7 @@ describe('MT5 account link', () => {
     let body: Record<string, unknown> = {};
     let current: Record<string, unknown> | null = null;
     mockApi({
+      'GET /mt5/status': SLOTS,
       'GET /mt5/connection': () => ({ status: 200, data: { connection: current, accountScope: ['5012345'] } }),
       'POST /mt5/connect': (c: Cfg) => {
         body = JSON.parse(c.data ?? '{}');
@@ -66,6 +69,7 @@ describe('MT5 account link', () => {
 
   it('shows the server refusal (all slots busy) in the pop-up', async () => {
     mockApi({
+      'GET /mt5/status': SLOTS,
       'GET /mt5/connection': { connection: null, accountScope: null },
       'POST /mt5/connect': () => ({
         status: 503,
@@ -85,6 +89,7 @@ describe('MT5 account link', () => {
   it('shows a linked account in the top bar and disconnects it', async () => {
     let disconnected = false;
     mockApi({
+      'GET /mt5/status': SLOTS,
       'GET /mt5/connection': () => ({ status: 200, data: { connection: { ...LINK, status: disconnected ? 'DISCONNECTING' : 'CONNECTED' } } }),
       'POST /mt5/disconnect': () => {
         disconnected = true;
@@ -96,5 +101,32 @@ describe('MT5 account link', () => {
     expect(screen.getByText('5012345')).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: 'Disconnect my MT5 account' }));
     expect(await screen.findByText('Disconnecting')).toBeInTheDocument();
+  });
+
+  it('never asks to link an account when the backend has no MT5 terminal slots (MetaApi cloud feed)', async () => {
+    let connectionCalls = 0;
+    mockApi({
+      'GET /mt5/status': { enabled: false, slots: 0, readySlots: 0, freeSlots: 0 },
+      'GET /mt5/connection': () => {
+        connectionCalls += 1;
+        return { status: 200, data: { connection: null, accountScope: null } };
+      },
+    });
+    act(() => useMt5Store.getState().setPromptOpen(true)); // as after a sign-in
+    renderWithProviders(<Shell />, { mock: false, user: server(['mt5:link']) });
+    await waitFor(() => expect(useMt5Store.getState().promptOpen).toBe(false));
+    expect(screen.queryByRole('dialog', { name: 'Connect your MT5 account' })).toBeNull();
+    expect(screen.queryByTestId('status-my-mt5')).toBeNull();
+    expect(connectionCalls).toBe(0);
+  });
+
+  it('does not ask either when the MT5 server cannot be reached', async () => {
+    mockApi({
+      'GET /mt5/status': () => ({ status: 502, data: { error: { code: 'BACKEND_UNREACHABLE', message: 'down' }, detail: 'down' } }),
+    });
+    act(() => useMt5Store.getState().setPromptOpen(true));
+    renderWithProviders(<Shell />, { mock: false, user: server(['mt5:link']) });
+    await waitFor(() => expect(useMt5Store.getState().promptOpen).toBe(false));
+    expect(screen.queryByRole('dialog', { name: 'Connect your MT5 account' })).toBeNull();
   });
 });
