@@ -14,13 +14,17 @@ SECURITY
 * DEMO only: the account type is checked on every connect; a CONTEST or REAL account raises NonDemoAccountError.
 * The token travels in the ``auth-token`` header only, never in a URL, a log line or an error message.
 
-Times: MetaApi returns true UTC times, so this gateway's broker clock is UTC and the ``time`` / ``time_msc`` values it
-returns are UTC epochs (the MT5 package returns broker-server epochs). MT5_SERVER_TIMEZONE is not used for MetaApi data.
+Times: MetaApi documents its ``time`` fields as UTC, so this gateway's broker clock is UTC and the ``time`` / ``time_msc``
+values it returns are UTC epochs (the MT5 package returns broker-server epochs). MT5_SERVER_TIMEZONE is not used.
+Guard: some broker servers have been seen to return quote times on the broker's clock (for example one hour ahead). A
+quote or the newest candle can never be in the future, so when one is ahead of now by a whole or half hour, that offset is
+learned (separately for quotes and for candles) and taken off every later time of that kind. ``time_offsets`` shows it.
 """
 from __future__ import annotations
 
 import logging
 import re
+import time
 from datetime import datetime, timedelta, timezone
 from typing import Any
 from urllib.parse import quote
@@ -38,6 +42,8 @@ log = logging.getLogger(__name__)
 TIMEFRAMES = {"M1": "1m", "M5": "5m", "M15": "15m", "M30": "30m", "H1": "1h", "H4": "4h", "D1": "1d", "W1": "1w"}
 MAX_CANDLES_PER_REQUEST = 1000
 MAX_DEALS_PER_REQUEST = 1000
+FUTURE_TOLERANCE = timedelta(minutes=2)       # more than this ahead of now = a clock offset, not network jitter
+MAX_OFFSET = timedelta(hours=14)
 
 # MetaApi enum strings -> the MT5 package's integer constants, so stored rows look the same whichever backend wrote them.
 ACCOUNT_TYPES = {"ACCOUNT_TRADE_MODE_DEMO": 0, "ACCOUNT_TRADE_MODE_CONTEST": 1, "ACCOUNT_TRADE_MODE_REAL": 2}
@@ -106,6 +112,8 @@ class MetaApiHttp:
         if not re.fullmatch(r"[A-Za-z0-9_-]{6,64}", account_id or ""):
             raise MT5ConnectionError("METAAPI_ACCOUNT_ID is not a MetaApi account id (copy it from app.metaapi.cloud).")
         self._token, self.account_id, self.domain = token, account_id, domain.strip().strip("/")
+        self.timeout = timeout
+        self.deadline: float | None = None     # time.monotonic() after which no request is started (hosted worker tick)
         self._http = httpx.Client(timeout=timeout, transport=transport, headers={"auth-token": token},
                                   follow_redirects=False)
         self.client_url: str | None = None
@@ -119,8 +127,14 @@ class MetaApiHttp:
         return f"https://mt-provisioning-api-v1.{self.domain}"
 
     def _get(self, url: str, params: dict[str, Any] | None = None, what: str = "request") -> Any:
+        timeout = self.timeout
+        if self.deadline is not None:
+            left = self.deadline - time.monotonic()
+            if left < 1:
+                raise MetaApiError(f"Time budget used up before the {what}; it is read on the next run.")
+            timeout = min(timeout, left)
         try:
-            resp = self._http.get(url, params=params)
+            resp = self._http.get(url, params=params, timeout=timeout)
         except httpx.HTTPError as exc:
             raise MetaApiError(f"MetaApi did not answer the {what} ({type(exc).__name__}).") from exc
         if resp.status_code == 401:
@@ -186,6 +200,21 @@ class MetaApiGateway:
         self.report: ConnectionReport | None = None
         self.investor_mode: bool | None = None
         self._points: dict[str, float] = {}
+        self.time_offsets: dict[str, timedelta] = {"quotes": timedelta(0), "candles": timedelta(0)}
+        self._now = lambda: datetime.now(timezone.utc)
+
+    def _learn_offset(self, kind: str, newest: datetime, now: datetime, period: timedelta = timedelta(0)) -> None:
+        """``newest`` (a quote time, or the newest candle's open) cannot be later than now. If it is, by about a whole or
+        half hour, that is the broker clock leaking through: remember the offset so it is taken off every later time."""
+        ahead = newest - self.time_offsets[kind] - now
+        if ahead <= FUTURE_TOLERANCE:
+            return
+        step = timedelta(minutes=30)
+        extra = step * round(ahead / step)
+        if extra < step or self.time_offsets[kind] + extra > MAX_OFFSET:
+            return
+        self.time_offsets[kind] += extra
+        log.warning("MetaApi %s times are %s ahead of UTC; correcting them", kind, self.time_offsets[kind])
 
     # ---- lifecycle
     def __enter__(self) -> "MetaApiGateway":
@@ -321,7 +350,10 @@ class MetaApiGateway:
         if price is None:
             log.warning("No tick available", extra={"broker_symbol": broker_symbol})
             return None
-        at = parse_time(price.get("time")) or datetime.now(timezone.utc)
+        now = self._now()
+        at = parse_time(price.get("time")) or now
+        self._learn_offset("quotes", at, now)
+        at = at - self.time_offsets["quotes"]
         point = self._points.get(broker_symbol)
         if point is None:
             spec = self.ensure_symbol(broker_symbol)
@@ -374,6 +406,11 @@ class MetaApiGateway:
             start = oldest - timedelta(seconds=1)
         if not bars:
             return None
+        newest = datetime.fromtimestamp(max(bars), timezone.utc)
+        self._learn_offset("candles", newest, self._now())
+        shift = int(self.time_offsets["candles"].total_seconds())
+        if shift:
+            bars = {k - shift: {**b, "time": b["time"] - shift} for k, b in bars.items()}
         ordered = [bars[k] for k in sorted(bars)]
         if start_pos:
             ordered = ordered[:-start_pos] if start_pos < len(ordered) else []

@@ -6,8 +6,11 @@ when MARKET_DATA_BACKEND=metaapi, METAAPI_TOKEN and METAAPI_ACCOUNT_ID are set a
 1. connects (account lookup, DEMO check) - a non-DEMO account stops the pass before anything is read or stored;
 2. stores the latest bid/ask of every enabled instrument (``source = "mt5"``: these are the broker's own prices);
 3. mirrors the account: a balance/equity snapshot, the deal history and pending orders (as ``sync-account`` does);
-4. every COLLECTION_INTERVAL_SECONDS, runs the normal Module 01 collection (specs, candles, validation, storage)
-   without the parquet snapshots, because the hosted API's disk is read-only.
+4. runs the normal Module 01 collection (specs, candles, validation, storage) for each instrument that has a new
+   complete M5 candle due, without the parquet snapshots, because the hosted API's disk is read-only. The instruments
+   with the oldest candles go first, and the pass stops starting new instruments after METAAPI_FEED_BUDGET_SECONDS, so
+   the worker tick (60 s limit on the hosted API) always finishes; the rest are collected on the next ticks. The first
+   download of HISTORICAL_CANDLE_COUNT candles is therefore spread over a few ticks.
 
 It reads only. It cannot place, change or close a trade: the MetaApi gateway sends GET requests on an allowlist of read
 paths and nothing else.
@@ -15,6 +18,7 @@ paths and nothing else.
 from __future__ import annotations
 
 import logging
+import time
 import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
@@ -24,7 +28,7 @@ from sqlalchemy.engine import Engine
 
 from aurum.config import Settings
 from aurum.database.connection import session_scope
-from aurum.database.models import DataCollectionLog
+from aurum.database.models import MarketCandle
 from aurum.database.repository import Repository
 
 log = logging.getLogger(__name__)
@@ -43,8 +47,8 @@ def enabled(settings: Any) -> bool:
 
 class BrokerFeed:
     def __init__(self, engine: Engine, settings: Settings, gateway_factory: Callable[[Settings], Any] | None = None,
-                 clock: Callable[[], datetime] | None = None):
-        self.engine, self.settings = engine, settings
+                 clock: Callable[[], datetime] | None = None, timer: Callable[[], float] = time.monotonic):
+        self.engine, self.settings, self.timer = engine, settings, timer
         self.repo = Repository(engine)
         self.clock = clock or (lambda: datetime.now(timezone.utc))
         if gateway_factory is None:
@@ -56,11 +60,21 @@ class BrokerFeed:
         from aurum.config import enabled_instruments, load_instruments
         return enabled_instruments(self.settings, load_instruments(self.settings.resolve(self.settings.instruments_config)))
 
-    def _candles_due(self, now: datetime) -> bool:
+    def _last_m5(self, inst: Any) -> datetime | None:
+        iid = self.repo.instrument_id(inst.symbol)
+        if iid is None:
+            return None
         with session_scope(self.engine) as s:
-            last = _utc(s.execute(select(func.max(DataCollectionLog.started_at))
-                                  .where(DataCollectionLog.event == "run")).scalar())
-        return last is None or now - last >= timedelta(seconds=self.settings.collection_interval_seconds - 5)
+            return _utc(s.execute(select(func.max(MarketCandle.ts_utc)).where(
+                MarketCandle.instrument_id == iid, MarketCandle.timeframe == "M5", MarketCandle.source == "mt5",
+                MarketCandle.is_complete.is_(True))).scalar())
+
+    def _candles_due(self, instruments: list[Any], now: datetime, force: bool) -> list[Any]:
+        """Instruments with a newer complete M5 candle than the stored one (all of them when forced), oldest first."""
+        far_past = datetime(1970, 1, 1, tzinfo=timezone.utc)
+        last = {i.symbol: self._last_m5(i) for i in instruments}
+        due = [i for i in instruments if force or last[i.symbol] is None or last[i.symbol] + timedelta(minutes=10) <= now]
+        return sorted(due, key=lambda i: last[i.symbol] or far_past)
 
     def run(self, force_candles: bool = False) -> dict[str, Any]:
         if not enabled(self.settings):
@@ -69,10 +83,14 @@ class BrokerFeed:
         from aurum.collectors.tick_collector import collect_tick
         from aurum.gateways.mt5_gateway import MT5Error
         now = self.clock()
+        started = self.timer()
+        budget = self.settings.metaapi_feed_budget_seconds
         instruments = self._instruments()
         out: dict[str, Any] = {"outcome": "updated"}
         try:
             with self.gateway_factory(self.settings) as gw:
+                if hasattr(gw, "api") and self.timer is time.monotonic:
+                    gw.api.deadline = started + self.settings.metaapi_feed_deadline_seconds   # hard stop for requests
                 run_id = f"feed-{uuid.uuid4().hex[:31]}"
                 ticks = 0
                 for inst in instruments:
@@ -92,16 +110,24 @@ class BrokerFeed:
                         gw, lookback_days=self.settings.metaapi_account_lookback_days, now=now)
                 except (MT5Error, ValueError) as exc:
                     out["account"] = {"error": f"{type(exc).__name__}: {exc}"[:300]}
-                if force_candles or self._candles_due(now):
+                due = self._candles_due(instruments, now, force_candles)
+                if due:
                     from aurum.services.market_data_service import MarketDataService
                     cc = gw.verify_clock(instruments, now_utc=now)
                     if not cc.ok:
                         out["candles"] = {"status": "skipped", "reason": cc.message}
                     else:
-                        summary = MarketDataService(self.settings, gw, self.repo, snapshots=False).run(
-                            instruments, self.settings.enabled_timeframes, now_utc=now)
-                        out["candles"] = {"status": summary.status, "unavailable": summary.unavailable,
-                                          "stored": sum(x.stored for x in summary.series)}
+                        service = MarketDataService(self.settings, gw, self.repo, snapshots=False)
+                        done: dict[str, Any] = {}
+                        for inst in due:
+                            if self.timer() - started >= budget:
+                                break                      # next tick continues; the worker tick must finish in time
+                            summary = service.run([inst], self.settings.enabled_timeframes, now_utc=now)
+                            done[inst.symbol] = {"status": summary.status, "stored": sum(x.stored for x in summary.series)}
+                        out["candles"] = {"collected": done, "deferred": [i.symbol for i in due if i.symbol not in done]}
+                offsets = {k: int(v.total_seconds()) for k, v in getattr(gw, "time_offsets", {}).items() if v}
+                if offsets:
+                    out["timeOffsetSeconds"] = offsets
         except MT5Error as exc:
             log.warning("Broker feed failed: %s", exc)
             return {"outcome": "failed", "error": f"{type(exc).__name__}: {exc}"[:300]}

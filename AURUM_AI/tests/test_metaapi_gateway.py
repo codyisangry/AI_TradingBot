@@ -38,7 +38,9 @@ class FakeMetaApi:
     """Answers the MetaApi provisioning, client and market-data REST paths the gateway reads."""
 
     def __init__(self, account_type="ACCOUNT_TRADE_MODE_DEMO", state="DEPLOYED", status="CONNECTED",
-                 investor=True, history=1500, symbols=("EURUSDm", "XAUUSDm", "GBPUSDm", "US30m")):
+                 investor=True, history=1500, symbols=("EURUSDm", "XAUUSDm", "GBPUSDm", "US30m"),
+                 quote_shift=timedelta(0), candle_shift=timedelta(0)):
+        self.quote_shift, self.candle_shift = quote_shift, candle_shift
         self.requests: list[httpx.Request] = []
         self.account_type, self.state, self.status, self.investor = account_type, state, status, investor
         self.history, self.symbols = history, set(symbols)
@@ -88,7 +90,8 @@ class FakeMetaApi:
                                                  "profitCurrency": "USD", "description": sym})
             bid = 2650.123 if gold else 1.10012
             return httpx.Response(200, json={"symbol": sym, "bid": bid, "ask": bid + (0.12 if gold else 0.00008),
-                                             "profitTickValue": 1.0, "lossTickValue": 1.0, "time": iso(NOW - timedelta(seconds=2)),
+                                             "profitTickValue": 1.0, "lossTickValue": 1.0,
+                                             "time": iso(NOW - timedelta(seconds=2) + self.quote_shift),
                                              "brokerTime": "2026-12-15 16:02:28.000"})
         m = re.fullmatch(r"/history-deals/time/([^/]+)/([^/]+)", rest)
         if m:
@@ -116,7 +119,7 @@ class FakeMetaApi:
         limit = int(request.url.params.get("limit", 1000))
         assert limit <= 1000
         start = request.url.params.get("startTime")
-        newest_open = int(NOW.timestamp()) // step * step          # the forming candle
+        newest_open = (int(NOW.timestamp()) // step * step) + int(self.candle_shift.total_seconds())  # the forming candle
         top = newest_open if start is None else int(datetime.fromisoformat(start.replace("Z", "+00:00")).timestamp()) // step * step
         oldest_allowed = newest_open - (self.history - 1) * step
         out = []
@@ -290,7 +293,8 @@ def test_broker_feed_stores_prices_account_and_candles_without_files(tmp_path):
     out = feed.run()
     assert out["outcome"] == "updated" and out["ticks"] == 2, out
     assert out["account"]["login"] == 12345678 and out["account"]["pending"] == 1
-    assert out["candles"]["status"] == "success" and out["candles"]["stored"] > 0
+    assert out["candles"]["deferred"] == [] and all(v["status"] == "success" and v["stored"] > 0
+                                                    for v in out["candles"]["collected"].values())
     with session_scope(eng) as ses:
         ticks = ses.execute(select(MarketTick)).scalars().all()
         assert {t.source for t in ticks} == {"mt5"} and len(ticks) == 2
@@ -356,3 +360,49 @@ def test_diagnose_metaapi_reports_each_step(tmp_path):
     assert by["connect"].status == OK and by["read-only password"].status == OK
     assert by["symbol XAUUSDm"].status == OK and by["symbol US30x"].status == "failed"
     assert all(TOKEN not in s.detail for s in steps)
+
+
+def test_quote_and_candle_times_on_the_broker_clock_are_corrected(tmp_path):
+    """Seen live: quotes one hour ahead of UTC. A quote or the forming candle can't be in the future."""
+    fake = FakeMetaApi(quote_shift=timedelta(hours=1), candle_shift=timedelta(hours=1))
+    gw = gateway(tmp_path, fake)
+    gw._now = lambda: NOW
+    with gw:
+        t = gw.tick("EURUSDm")
+        assert t["ts_utc"] == NOW - timedelta(seconds=2)
+        assert gw.time_offsets["quotes"] == timedelta(hours=1)
+        rates = gw.copy_rates("EURUSDm", "M5", 0, 20)
+        assert rates["time"][-1] == int(NOW.timestamp()) // 300 * 300
+        assert gw.time_offsets["candles"] == timedelta(hours=1)
+        assert gw.tick("EURUSDm")["ts_utc"] == NOW - timedelta(seconds=2)       # learned once, applied after
+
+
+def test_correct_times_are_left_alone(tmp_path):
+    gw = gateway(tmp_path, FakeMetaApi())
+    gw._now = lambda: NOW
+    with gw:
+        gw.tick("EURUSDm"), gw.copy_rates("EURUSDm", "H1", 0, 5)
+        assert gw.time_offsets == {"quotes": timedelta(0), "candles": timedelta(0)}
+
+
+def test_broker_feed_stops_starting_instruments_when_the_budget_is_spent(tmp_path):
+    s = settings_for(tmp_path, metaapi_feed_budget_seconds=5)
+    eng = engine_from_settings(s)
+    init_database(eng)
+    fake = FakeMetaApi()
+    clock = iter([0.0, 1.0, 6.0, 6.0, 6.0, 6.0])          # start; before EURUSD (1 s); before XAUUSD (6 s, over budget)
+    feed = BrokerFeed(eng, s, gateway_factory=lambda st: MetaApiGateway(st, transport=httpx.MockTransport(fake)),
+                      clock=lambda: NOW, timer=lambda: next(clock))
+    out = feed.run()
+    assert len(out["candles"]["collected"]) == 1 and len(out["candles"]["deferred"]) == 1
+    nxt = BrokerFeed(eng, s, gateway_factory=lambda st: MetaApiGateway(st, transport=httpx.MockTransport(fake)),
+                     clock=lambda: NOW, timer=lambda: 0.0).run()
+    assert list(nxt["candles"]["collected"]) == out["candles"]["deferred"]   # the deferred one goes next
+
+
+def test_request_deadline_stops_new_requests(tmp_path):
+    import time as _time
+    with gateway(tmp_path, FakeMetaApi()) as gw:
+        gw.api.deadline = _time.monotonic() - 1
+        with pytest.raises(MT5ConnectionError, match="Time budget"):
+            gw.account_snapshot()
