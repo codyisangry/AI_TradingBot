@@ -7,6 +7,7 @@ change against the previous completed D1 close.
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 from typing import Any
 
 from sqlalchemy import and_, func, or_, select
@@ -28,6 +29,9 @@ ASSET_CLASS = {"forex": "forex", "fx": "forex", "metal": "commodities", "metals"
 # A quote is "live" while its latest tick is this fresh; older means the feed is not updating.
 LIVE_TICK_SECONDS = 120
 BACKUP_LIVE_SECONDS = 20 * 60   # the backup feed fetches every few minutes, not every second
+# A stored tick later than now + this has a wrong clock (e.g. a broker time zone leaking through): never show it as
+# the latest price, or it would hide every correct tick until real time catches up with it.
+FUTURE_TICK_TOLERANCE = timedelta(minutes=2)
 
 
 def _utc(dt: datetime | None) -> datetime | None:
@@ -46,9 +50,11 @@ def asset_class(v: str | None) -> str:
 
 
 class MarketQueries:
-    def __init__(self, engine: Engine):
+    def __init__(self, engine: Engine, live: Any = None):
         self.engine = engine
         self.repo = Repository(engine)
+        # Optional live price source (aurum.api.live_quotes.LiveQuotes): its newer bid/ask replace the stored tick.
+        self.live = live
 
     # ------------------------------------------------------------------ instruments & specs
     def instruments(self) -> list[dict[str, Any]]:
@@ -74,14 +80,20 @@ class MarketQueries:
         now = now or datetime.now(timezone.utc)
         day_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
         specs = {s["symbol"]: s for s in self.repo.latest_specs()}
+        live = self.live.get() if self.live is not None else {}
         out: list[dict[str, Any]] = []
         with session_scope(self.engine) as s:
             q = select(Instrument).order_by(Instrument.symbol)
             if symbols:
                 q = q.where(Instrument.symbol.in_([x.upper() for x in symbols]))
             for inst in s.execute(q).scalars().all():
-                tick = s.execute(select(MarketTick).where(MarketTick.instrument_id == inst.id)
+                tick = s.execute(select(MarketTick).where(MarketTick.instrument_id == inst.id,
+                                                          MarketTick.ts_utc <= now + FUTURE_TICK_TOLERANCE)
                                  .order_by(MarketTick.ts_utc.desc()).limit(1)).scalar()
+                lt = live.get(inst.symbol)
+                if lt is not None and (tick is None or tick.bid is None or _utc(lt["ts_utc"]) >= _utc(tick.ts_utc)):
+                    tick = SimpleNamespace(bid=lt["bid"], ask=lt.get("ask"), ts_utc=_utc(lt["ts_utc"]), source="mt5",
+                                           spread_points=lt.get("spread_points"))
                 if tick is None or tick.bid is None:
                     continue  # no live price yet: the instrument is simply absent from quotes
                 sp = specs.get(inst.symbol, {})
@@ -122,7 +134,9 @@ class MarketQueries:
     def latest_tick_time(self) -> datetime | None:
         with session_scope(self.engine) as s:
             # MT5 ticks only: backup prices keep the site moving but must not hide that the MT5 PC is offline.
-            return _utc(s.execute(select(func.max(MarketTick.ts_utc)).where(MarketTick.source == "mt5")).scalar())
+            now = datetime.now(timezone.utc)
+            return _utc(s.execute(select(func.max(MarketTick.ts_utc)).where(
+                MarketTick.source == "mt5", MarketTick.ts_utc <= now + FUTURE_TICK_TOLERANCE)).scalar())
 
     # ------------------------------------------------------------------ candles
     def candles(self, symbol: str, timeframe: str, limit: int = 500) -> list[dict[str, Any]]:
