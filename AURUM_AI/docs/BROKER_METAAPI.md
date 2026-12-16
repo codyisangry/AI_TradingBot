@@ -50,16 +50,24 @@ the gateway from `MARKET_DATA_BACKEND`.
 | Pending orders (listed, never changed) | `GET .../orders` |
 | Clock check | `GET .../server-time` |
 
-* **Times:** MetaApi returns UTC times, so this backend needs no broker time zone, and `MT5_SERVER_TIMEZONE` does not
-  apply to it. Rows it writes keep `mt5_time` as a UTC epoch. The MT5 package writes a broker-server epoch instead.
+* **Times:** MetaApi documents its times as UTC, so this backend needs no broker time zone, and `MT5_SERVER_TIMEZONE`
+  does not apply to it. Rows it writes keep `mt5_time` as a UTC epoch. The MT5 package writes a broker-server epoch
+  instead. On the first live run (Exness-MT5Trial10, 2026-12-16), quote times arrived one hour ahead of UTC. A quote,
+  or the candle that is still forming, can never be in the future. So when either one is ahead of now by a whole or half
+  hour, the gateway learns that offset (separately for quotes and for candles), takes it off every later time of that
+  kind, and logs a warning. The worker result shows it as `timeOffsetSeconds`.
 * **Source:** the rows are labelled `source = "mt5"`, because they are the broker's own prices from the same MT5
   server. That is why the Twelve Data backup feed ([BACKUP_PRICES.md](BACKUP_PRICES.md)) stays idle while MetaApi
   sends prices.
 * **Cloud feed** (`aurum/collectors/broker_feed.py`, worker step `broker_feed`): on every tick it stores the latest
   bid/ask, a balance/equity snapshot, the deal history of the last `METAAPI_ACCOUNT_LOOKBACK_DAYS`, and the pending
-  orders. Every `COLLECTION_INTERVAL_SECONDS` it also runs the normal collection of specs, candles and validation.
-  That collection writes no parquet snapshots, because the hosted API's disk is read-only. A non-DEMO account stops
-  the pass before anything is stored.
+  orders. It then runs the normal collection of specs, candles and validation for each instrument that has a new
+  complete M5 candle due, starting with the instruments whose stored candles are oldest. That collection writes no
+  parquet snapshots, because the hosted API's disk is read-only. A worker tick on the hosted API may run for at most 60 s.
+  To stay under that, the feed starts no new instrument after `METAAPI_FEED_BUDGET_SECONDS` and sends no request after
+  `METAAPI_FEED_DEADLINE_SECONDS`. Instruments it skips are collected on the next ticks, which also spreads the first
+  download of `HISTORICAL_CANDLE_COUNT` candles over a few ticks. A non-DEMO account stops the pass before anything is
+  stored.
 * **On a Mac:** the commands are the same as on Windows, for example `python -m aurum.cli collect --loop` and
   `python -m aurum.cli stream-ticks --interval 5`. The Windows supervisor `scripts/run_collector.py` is not needed.
   Use a quote interval of a few seconds, because each quote is one HTTPS request. When the hosted API already runs the
@@ -78,6 +86,8 @@ the gateway from `MARKET_DATA_BACKEND`.
 | `METAAPI_REQUIRE_INVESTOR` | false | Refuse to connect unless MetaApi confirms the investor (read-only) password |
 | `METAAPI_CLOUD_FEED` | true | Hosted API: run the `broker_feed` worker step |
 | `METAAPI_ACCOUNT_LOOKBACK_DAYS` | 30 | Deal history window read on each pass |
+| `METAAPI_FEED_BUDGET_SECONDS` | 30 | Hosted API: no new instrument's candles are started after this many seconds of a pass |
+| `METAAPI_FEED_DEADLINE_SECONDS` | 48 | Hosted API: no MetaApi request is sent after this many seconds, so the 60 s tick finishes |
 
 ## Cost and limits
 
@@ -96,7 +106,10 @@ covered by this backend.
   shapes, including the account mirror built from them;
 * the cloud feed end to end on SQLite (no files written, candles only when due, a REAL account stores nothing), and
   that the worker runs it first;
+* quote and candle times that arrive an hour ahead are corrected, and correct times are left alone;
+* the time budget: instruments past the budget wait for the next tick, and no request is sent after the deadline;
 * `diagnose` for this backend.
 
-These tests do not reach MetaApi itself. The REST paths follow MetaApi's documentation. The first run against a real
-account is the live check: run `python -m aurum.cli diagnose --no-db`.
+These tests do not reach MetaApi itself. The REST paths follow MetaApi's documentation. They were confirmed live on
+2026-12-16: every read path answered 200 for an Exness MT5 demo through the London region. To check your own account,
+run `python -m aurum.cli diagnose --no-db`.

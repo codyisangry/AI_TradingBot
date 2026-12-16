@@ -63,6 +63,8 @@ class Settings(BaseSettings):
     metaapi_require_investor: bool = False                   # refuse a connection made with the master password
     metaapi_cloud_feed: bool = True                          # hosted API: the worker reads prices + account itself
     metaapi_account_lookback_days: int = Field(30, ge=1, le=3650)
+    metaapi_feed_budget_seconds: float = Field(30, ge=5, le=50)  # hosted API: start no new instrument after this
+    metaapi_feed_deadline_seconds: float = Field(48, ge=10, le=55)  # hosted API: no MetaApi request after this
 
     # Per-person MT5 link: after signing in, a person authorises their own DEMO account and AURUM mirrors it read-only
     # through a dedicated terminal copy ("slot"). 0 slots = the feature is off. Create slots with
