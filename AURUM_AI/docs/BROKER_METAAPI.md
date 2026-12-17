@@ -62,7 +62,10 @@ the gateway from `MARKET_DATA_BACKEND`.
 * **Cloud feed** (`aurum/collectors/broker_feed.py`, worker step `broker_feed`): on every tick it stores the latest
   bid/ask, a balance/equity snapshot, the deal history of the last `METAAPI_ACCOUNT_LOOKBACK_DAYS`, and the pending
   orders. It then runs the normal collection of specs, candles and validation for each instrument that has a new
-  complete M5 candle due, starting with the instruments whose stored candles are oldest. That collection writes no
+  complete M5 candle due. Instruments whose last candle collection failed go last; otherwise the ones whose stored
+  candles are oldest go first. So one instrument that MetaApi is slow to answer cannot hold up the others pass after
+  pass. Each candle request waits at most `METAAPI_CANDLE_TIMEOUT_SECONDS`. After one request times out, that
+  instrument's other timeframes are left for the next pass. That collection writes no
   parquet snapshots, because the hosted API's disk is read-only. A worker tick on the hosted API may run for at most 60 s.
   To stay under that, the feed starts no new instrument after `METAAPI_FEED_BUDGET_SECONDS` and sends no request after
   `METAAPI_FEED_DEADLINE_SECONDS`. Instruments it skips are collected on the next ticks, which also spreads the first
@@ -95,8 +98,9 @@ the gateway from `MARKET_DATA_BACKEND`.
 | `METAAPI_REQUIRE_INVESTOR` | false | Refuse to connect unless MetaApi confirms the investor (read-only) password |
 | `METAAPI_CLOUD_FEED` | true | Hosted API: run the `broker_feed` worker step |
 | `METAAPI_ACCOUNT_LOOKBACK_DAYS` | 30 | Deal history window read on each pass |
-| `METAAPI_FEED_BUDGET_SECONDS` | 30 | Hosted API: no new instrument's candles are started after this many seconds of a pass |
-| `METAAPI_FEED_DEADLINE_SECONDS` | 48 | Hosted API: no MetaApi request is sent after this many seconds, so the 60 s tick finishes |
+| `METAAPI_FEED_BUDGET_SECONDS` | 25 | Hosted API: no new instrument's candles are started after this many seconds of a pass |
+| `METAAPI_FEED_DEADLINE_SECONDS` | 40 | Hosted API: no MetaApi request is sent after this many seconds, so the 60 s tick (with the worker's other steps) finishes |
+| `METAAPI_CANDLE_TIMEOUT_SECONDS` | 8 | Hosted API: the longest one candle request may take; a slow instrument's other timeframes wait for the next pass |
 | `METAAPI_LIVE_QUOTES` | true | Quotes and the quote stream read MetaApi's current price as well as the stored ticks |
 | `METAAPI_LIVE_QUOTE_SECONDS` | 2 | At most one live price read per this many seconds, shared by every open dashboard |
 
@@ -119,6 +123,8 @@ covered by this backend.
   that the worker runs it first;
 * quote and candle times that arrive an hour ahead are corrected, and correct times are left alone;
 * the time budget: instruments past the budget wait for the next tick, and no request is sent after the deadline;
+* a candle request that times out skips that instrument's other timeframes, and an instrument whose last collection
+  failed goes after the others, so it cannot block them;
 * `diagnose` for this backend.
 
 `tests/test_live_quotes.py` covers the live dashboard quotes with a fake gateway: the live price replaces an older

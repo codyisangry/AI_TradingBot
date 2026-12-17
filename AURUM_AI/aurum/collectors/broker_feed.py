@@ -7,10 +7,13 @@ when MARKET_DATA_BACKEND=metaapi, METAAPI_TOKEN and METAAPI_ACCOUNT_ID are set a
 2. stores the latest bid/ask of every enabled instrument (``source = "mt5"``: these are the broker's own prices);
 3. mirrors the account: a balance/equity snapshot, the deal history and pending orders (as ``sync-account`` does);
 4. runs the normal Module 01 collection (specs, candles, validation, storage) for each instrument that has a new
-   complete M5 candle due, without the parquet snapshots, because the hosted API's disk is read-only. The instruments
-   with the oldest candles go first, and the pass stops starting new instruments after METAAPI_FEED_BUDGET_SECONDS, so
-   the worker tick (60 s limit on the hosted API) always finishes; the rest are collected on the next ticks. The first
-   download of HISTORICAL_CANDLE_COUNT candles is therefore spread over a few ticks.
+   complete M5 candle due, without the parquet snapshots, because the hosted API's disk is read-only. Instruments whose
+   last candle collection failed go last, then the ones with the oldest candles go first, so one instrument that
+   MetaApi is slow to answer cannot block the others pass after pass. Each candle request waits at most
+   METAAPI_CANDLE_TIMEOUT_SECONDS, and after one times out the rest of that instrument's timeframes wait for the next
+   pass. The pass stops starting new instruments after METAAPI_FEED_BUDGET_SECONDS, so the worker tick (60 s limit on
+   the hosted API) always finishes; the rest are collected on the next ticks. The first download of
+   HISTORICAL_CANDLE_COUNT candles is therefore spread over a few ticks.
 
 It reads only. It cannot place, change or close a trade: the MetaApi gateway sends GET requests on an allowlist of read
 paths and nothing else.
@@ -28,7 +31,7 @@ from sqlalchemy.engine import Engine
 
 from aurum.config import Settings
 from aurum.database.connection import session_scope
-from aurum.database.models import MarketCandle
+from aurum.database.models import DataCollectionLog, MarketCandle
 from aurum.database.repository import Repository
 
 log = logging.getLogger(__name__)
@@ -69,12 +72,27 @@ class BrokerFeed:
                 MarketCandle.instrument_id == iid, MarketCandle.timeframe == "M5", MarketCandle.source == "mt5",
                 MarketCandle.is_complete.is_(True))).scalar())
 
+    def _last_failed(self, symbols: list[str]) -> set[str]:
+        """Symbols whose most recent candle collection log is a failure."""
+        if not symbols:
+            return set()
+        with session_scope(self.engine) as s:
+            latest = (select(DataCollectionLog.symbol, func.max(DataCollectionLog.started_at).label("at"))
+                      .where(DataCollectionLog.event == "candles", DataCollectionLog.symbol.in_(symbols))
+                      .group_by(DataCollectionLog.symbol).subquery())
+            rows = s.execute(select(DataCollectionLog.symbol, DataCollectionLog.status).join(
+                latest, (DataCollectionLog.symbol == latest.c.symbol) & (DataCollectionLog.started_at == latest.c.at))
+                .where(DataCollectionLog.event == "candles")).all()
+        return {sym for sym, status in rows if status == "failed"}
+
     def _candles_due(self, instruments: list[Any], now: datetime, force: bool) -> list[Any]:
-        """Instruments with a newer complete M5 candle than the stored one (all of them when forced), oldest first."""
+        """Instruments with a newer complete M5 candle than the stored one (all of them when forced): the ones whose
+        last collection failed go last, otherwise the oldest stored candles go first."""
         far_past = datetime(1970, 1, 1, tzinfo=timezone.utc)
         last = {i.symbol: self._last_m5(i) for i in instruments}
         due = [i for i in instruments if force or last[i.symbol] is None or last[i.symbol] + timedelta(minutes=10) <= now]
-        return sorted(due, key=lambda i: last[i.symbol] or far_past)
+        failed = self._last_failed([i.symbol for i in due])
+        return sorted(due, key=lambda i: (i.symbol in failed, last[i.symbol] or far_past))
 
     def run(self, force_candles: bool = False) -> dict[str, Any]:
         if not enabled(self.settings):
@@ -91,6 +109,8 @@ class BrokerFeed:
             with self.gateway_factory(self.settings) as gw:
                 if hasattr(gw, "api") and self.timer is time.monotonic:
                     gw.api.deadline = started + self.settings.metaapi_feed_deadline_seconds   # hard stop for requests
+                if hasattr(gw, "candle_timeout"):
+                    gw.candle_timeout = self.settings.metaapi_candle_timeout_seconds
                 run_id = f"feed-{uuid.uuid4().hex[:31]}"
                 ticks = 0
                 for inst in instruments:

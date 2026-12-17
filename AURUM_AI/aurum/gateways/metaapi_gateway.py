@@ -99,9 +99,10 @@ def _int_id(v: Any) -> int:
 class MetaApiError(MT5ConnectionError):
     """MetaApi refused or failed a request. The message never contains the token."""
 
-    def __init__(self, message: str, status: int | None = None):
+    def __init__(self, message: str, status: int | None = None, timed_out: bool = False):
         super().__init__(message)
         self.status = status
+        self.timed_out = timed_out
 
 
 class MetaApiHttp:
@@ -126,8 +127,9 @@ class MetaApiHttp:
     def provisioning_url(self) -> str:
         return f"https://mt-provisioning-api-v1.{self.domain}"
 
-    def _get(self, url: str, params: dict[str, Any] | None = None, what: str = "request") -> Any:
-        timeout = self.timeout
+    def _get(self, url: str, params: dict[str, Any] | None = None, what: str = "request",
+             timeout: float | None = None) -> Any:
+        timeout = min(self.timeout, timeout) if timeout else self.timeout
         if self.deadline is not None:
             left = self.deadline - time.monotonic()
             if left < 1:
@@ -136,7 +138,8 @@ class MetaApiHttp:
         try:
             resp = self._http.get(url, params=params, timeout=timeout)
         except httpx.HTTPError as exc:
-            raise MetaApiError(f"MetaApi did not answer the {what} ({type(exc).__name__}).") from exc
+            raise MetaApiError(f"MetaApi did not answer the {what} ({type(exc).__name__}).",
+                               timed_out=isinstance(exc, httpx.TimeoutException)) from exc
         if resp.status_code == 401:
             raise MetaApiError("MetaApi rejected METAAPI_TOKEN (401). Create a new token at app.metaapi.cloud.", 401)
         if resp.status_code == 403:
@@ -175,13 +178,14 @@ class MetaApiHttp:
         self.market_url = f"https://mt-market-data-client-api-v1.{region}.{client_domain}"
 
     # ---- account reads (client API)
-    def read(self, path: str, params: dict[str, Any] | None = None, market: bool = False, what: str = "request") -> Any:
+    def read(self, path: str, params: dict[str, Any] | None = None, market: bool = False, what: str = "request",
+             timeout: float | None = None) -> Any:
         if not any(p.match(path) for p in _READ_PATHS):
             raise ReadOnlyViolation(f"Refusing MetaApi path {path!r}: not on the read-only allowlist.")
         base = self.market_url if market else self.client_url
         if base is None:
             raise MT5ConnectionError("Not connected to MetaApi. Call connect() first.")
-        return self._get(f"{base}/users/current/accounts/{self.account_id}{path}", params, what)
+        return self._get(f"{base}/users/current/accounts/{self.account_id}{path}", params, what, timeout)
 
 
 class MetaApiGateway:
@@ -202,6 +206,10 @@ class MetaApiGateway:
         self._points: dict[str, float] = {}
         self.time_offsets: dict[str, timedelta] = {"quotes": timedelta(0), "candles": timedelta(0)}
         self._now = lambda: datetime.now(timezone.utc)
+        # Hosted feed: a shorter per-request timeout for candle reads, and the symbols whose candle read timed out in
+        # this pass. Their remaining timeframes are skipped, so one slow symbol cannot use up the whole worker tick.
+        self.candle_timeout: float | None = None
+        self.slow_symbols: set[str] = set()
 
     def _learn_offset(self, kind: str, newest: datetime, now: datetime, period: timedelta = timedelta(0)) -> None:
         """``newest`` (a quote time, or the newest candle's open) cannot be later than now. If it is, by about a whole or
@@ -371,6 +379,9 @@ class MetaApiGateway:
         if timeframe not in TIMEFRAME_SECONDS:
             raise ValueError(f"Unsupported timeframe {timeframe}")
         tf = TIMEFRAMES[timeframe]
+        if broker_symbol in self.slow_symbols:
+            raise MetaApiError(f"Skipped the {broker_symbol} {timeframe} candles: MetaApi did not answer an earlier "
+                               f"{broker_symbol} candle request in this pass; they are read on the next run.")
         want = max(0, int(start_pos)) + max(0, int(count))
         bars: dict[int, dict[str, Any]] = {}
         start: datetime | None = None
@@ -380,8 +391,11 @@ class MetaApiGateway:
             if start is not None:
                 params["startTime"] = _iso(start)
             try:
-                page = self.api.read(path, params, market=True, what=f"{broker_symbol} {timeframe} candles")
+                page = self.api.read(path, params, market=True, what=f"{broker_symbol} {timeframe} candles",
+                                     timeout=self.candle_timeout)
             except MetaApiError as exc:
+                if exc.timed_out:
+                    self.slow_symbols.add(broker_symbol)
                 if exc.status == 404 and not bars:
                     log.warning("No candles available", extra={"broker_symbol": broker_symbol, "timeframe": timeframe})
                     return None
