@@ -406,3 +406,47 @@ def test_request_deadline_stops_new_requests(tmp_path):
         gw.api.deadline = _time.monotonic() - 1
         with pytest.raises(MT5ConnectionError, match="Time budget"):
             gw.account_snapshot()
+
+
+class SlowCandles(FakeMetaApi):
+    """Times out every candle request for the given broker symbols."""
+
+    def __init__(self, slow=("EURUSDm",), **kw):
+        super().__init__(**kw)
+        self.slow = set(slow)
+
+    def _candles(self, rest, request):
+        if any(f"/symbols/{s}/" in rest for s in self.slow):
+            raise httpx.ReadTimeout("slow", request=request)
+        return super()._candles(rest, request)
+
+
+def test_candle_timeout_skips_the_rest_of_that_symbol(tmp_path):
+    fake = SlowCandles()
+    with gateway(tmp_path, fake) as gw:
+        with pytest.raises(MT5ConnectionError) as first:
+            gw.copy_rates("EURUSDm", "H1", 0, 5)
+        assert first.value.timed_out and "EURUSDm" in gw.slow_symbols
+        sent = len(fake.requests)
+        with pytest.raises(MT5ConnectionError, match="Skipped the EURUSDm M5 candles"):
+            gw.copy_rates("EURUSDm", "M5", 0, 5)
+        assert len(fake.requests) == sent                 # no second request for the slow symbol
+        assert gw.copy_rates("XAUUSDm", "H1", 0, 5) is not None
+
+
+def test_broker_feed_puts_a_failing_instrument_last(tmp_path):
+    s = settings_for(tmp_path)
+    eng = engine_from_settings(s)
+    init_database(eng)
+    fake = SlowCandles(slow=("EURUSDm",))
+
+    def feed():
+        return BrokerFeed(eng, s, gateway_factory=lambda st: MetaApiGateway(st, transport=httpx.MockTransport(fake)),
+                          clock=lambda: NOW, timer=lambda: 0.0)
+
+    first = feed()
+    assert [i.symbol for i in first._candles_due(first._instruments(), NOW, False)] == ["EURUSD", "XAUUSD"]
+    out = first.run()
+    assert out["candles"]["collected"]["XAUUSD"]["stored"] > 0          # the slow one did not block gold
+    again = feed()
+    assert [i.symbol for i in again._candles_due(again._instruments(), NOW, True)] == ["XAUUSD", "EURUSD"]
